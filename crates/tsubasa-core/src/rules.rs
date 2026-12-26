@@ -7,6 +7,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
+use std::sync::Arc;
+use crate::rule_index::KeywordIndex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -32,7 +34,17 @@ pub struct Rule {
 }
 
 #[derive(Default, Clone, Debug)]
-pub struct RuleSet {
+pub struct RuleSet(Arc<CompiledRules>);
+
+impl std::ops::Deref for RuleSet {
+    type Target = CompiledRules;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+#[derive(Default, Debug)]
+pub struct CompiledRules {
+    keyword_index: KeywordIndex,
+    cidr_index: HashMap<(u32, u32), usize>,
     exact: HashMap<String, (Action, usize)>,
     suffix: HashMap<String, (Action, usize)>,
     keywords: Vec<(String, Action, usize)>,
@@ -61,7 +73,7 @@ impl RuleSet {
             .iter()
             .map(|(k, v)| (k.to_ascii_lowercase(), *v))
             .collect();
-        let mut set = RuleSet::default();
+        let mut set = CompiledRules::default();
         let mut keywords = HashSet::new();
         let mut cidrs = HashSet::new();
         for (line_no, raw) in text.lines().enumerate() {
@@ -125,7 +137,9 @@ impl RuleSet {
                 _ => set.bad_lines.push(line_no + 1),
             }
         }
-        set
+        set.keyword_index = KeywordIndex::new(set.keywords.iter().map(|k| k.0.as_str()));
+        set.cidr_index = set.cidrs.iter().enumerate().map(|(i, (net, mask, _, _))| ((*net, *mask), i)).collect();
+        RuleSet(Arc::new(set))
     }
 
     /// Diagnostic requests carry configured lane names in a comment, preserving
@@ -167,36 +181,23 @@ impl RuleSet {
                 None => break,
             }
         }
-        for (k, a, _) in &self.keywords {
-            if host.contains(k.as_str()) {
-                return Some(*a);
-            }
-        }
-        None
+        self.keyword_index.first(&host).map(|i| self.keywords[i].1)
     }
 
     /// The first matching IP-CIDR rule for an IPv4 destination. Order is
     /// the order of the rule text; the most specific prefix wins only when
     /// it comes first, matching the "first match" semantics of the pack.
     pub fn ipv4(&self, ip: Ipv4Addr) -> Option<Action> {
-        let a = u32::from(ip);
-        self.cidrs
-            .iter()
-            .find(|(net, mask, _, _)| a & *mask == *net)
-            .map(|(_, _, action, _)| *action)
+        self.ipv4_trace(ip).map(|(_, _, action)| action)
     }
 
-    /// The first matching IP-CIDR rule for an IPv4 destination with the
-    /// rule's index and text value, for the rule-trace view.
     fn ipv4_trace(&self, ip: Ipv4Addr) -> Option<(usize, u8, Action)> {
-        let a = u32::from(ip);
-        self.cidrs.iter().enumerate().find_map(|(i, (net, mask, action, _))| {
-            if a & *mask == *net {
-                Some((i, mask.count_ones() as u8, *action))
-            } else {
-                None
-            }
-        })
+        let addr = u32::from(ip);
+        // Source order wins, NOT longest-prefix. At most 33 hash lookups.
+        (0..=32).filter_map(|bits| {
+            let mask = if bits == 0 { 0 } else { !0u32 << (32 - bits) };
+            self.cidr_index.get(&(addr & mask, mask)).copied()
+        }).min().map(|i| (i, self.cidrs[i].1.count_ones() as u8, self.cidrs[i].2))
     }
 
     /// Explain why `host` (and its destination address when known) routes
@@ -227,17 +228,10 @@ impl RuleSet {
                 None => break,
             }
         }
-        for (k, a, ln) in &self.keywords {
-            if host.contains(k.as_str()) {
-                return Some(RuleTrace {
-                    kind: Kind::Keyword,
-                    value: k.clone(),
-                    action: *a,
-                    line: *ln,
-                });
-            }
-        }
-        None
+        self.keyword_index.first(&host).map(|i| {
+            let (k, a, ln) = &self.keywords[i];
+            RuleTrace { kind: Kind::Keyword, value: k.clone(), action: *a, line: *ln }
+        })
     }
 
     /// Explain the IP-CIDR rule that matches `ip`, if any.
@@ -245,7 +239,7 @@ impl RuleSet {
         let (i, prefix, action) = self.ipv4_trace(ip)?;
         Some(RuleTrace {
             kind: Kind::Cidr,
-            value: format!("{ip}/{prefix}"),
+            value: format!("{}/{prefix}", Ipv4Addr::from(self.cidrs[i].0)),
             action,
             line: self.cidrs.get(i).map(|c| c.3).unwrap_or(0),
         })
@@ -553,7 +547,7 @@ mod tests {
         assert!(set.trace_domain("other.org").is_none());
         let t = set.trace_ipv4(Ipv4Addr::new(10, 1, 7, 9)).unwrap();
         assert_eq!((t.kind, t.action), (Kind::Cidr, Action::Direct));
-        assert_eq!(t.value, "10.1.7.9/16");
+        assert_eq!(t.value, "10.1.0.0/16");
         assert!(set.trace_ipv4(Ipv4Addr::new(10, 2, 0, 1)).is_none());
     }
 
@@ -599,4 +593,19 @@ mod diagnostic_regression {
         assert_eq!(r.domain("food"), Some(Action::Direct));
         assert_eq!(r.ipv4("10.1.2.3".parse().unwrap()), Some(Action::Tunnel));
     }
+    #[test]
+    fn indexes_preserve_priority_and_share_storage() {
+        let r = RuleSet::parse("keyword|late|block\nkeyword|early|direct\ncidr|10.0.0.0/8|block\ncidr|10.2.0.0/16|direct");
+        assert_eq!(r.domain("early.late"), Some(Action::Block));
+        assert_eq!(r.trace_domain("early.late").unwrap().line, 1);
+        assert_eq!(r.ipv4("10.2.3.4".parse().unwrap()), Some(Action::Block));
+        assert_eq!(r.trace_ipv4("10.2.3.4".parse().unwrap()).unwrap().value, "10.0.0.0/8");
+        assert!(Arc::ptr_eq(&r.0, &r.clone().0));
+        for n in 0..=255 {
+            let ip = Ipv4Addr::new(n, 2, 3, 4);
+            let linear = r.cidrs.iter().find(|(net, mask, _, _)| u32::from(ip) & mask == *net).map(|r| r.2);
+            assert_eq!(r.ipv4(ip), linear);
+        }
+    }
+
 }

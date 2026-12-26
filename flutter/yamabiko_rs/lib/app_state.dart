@@ -2534,7 +2534,7 @@ class AppState extends ChangeNotifier {
 
   void _startTick() {
     _tick?.cancel();
-    _tick = Timer.periodic(const Duration(milliseconds: 500), (_) => _poll());
+    _tick = Timer.periodic(const Duration(seconds: 1), (_) => _poll());
   }
 
   void _stopTick() {
@@ -2794,7 +2794,7 @@ class AppState extends ChangeNotifier {
             _reportErrorOnce(s.err);
           }
         }
-        if (_pollCount++ % 4 == 0) {
+        if (_pollCount++ % 5 == 0) {
           try {
             final fj = await _ch.invokeMethod<String>('flows') ?? '[]';
             final dj = await _ch.invokeMethod<String>('decisions') ?? '[]';

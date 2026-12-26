@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use tsubasa_core::config::parse_lanes;
 use tsubasa_core::fetch::{self, FetchDrive};
 use tsubasa_core::names;
 use tsubasa_core::netstack::{NetStack, RouteCfg};
@@ -20,6 +21,12 @@ use tsubasa_core::probe;
 use tsubasa_core::rules::RuleSet;
 use tsubasa_core::stream::conn::{Config as StreamConfig, Conn};
 use tsubasa_core::tunnel::Tunnel;
+
+static WAKE: OnceLock<Option<tsubasa_core::engine::EventWake>> = OnceLock::new();
+fn event_wake() -> Option<&'static tsubasa_core::engine::EventWake> {
+    WAKE.get_or_init(|| tsubasa_core::engine::EventWake::new().ok()).as_ref()
+}
+fn wake_engine() { if let Some(wake) = event_wake() { wake.signal(); } }
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static ENGINE: OnceLock<Mutex<Option<thread::JoinHandle<()>>>> = OnceLock::new();
@@ -104,37 +111,6 @@ fn route_domestic(s: &str) -> Option<[u8; 2]> {
         return Some([b[0], b[1]]);
     }
     None
-}
-
-struct LaneCfg {
-    fec: bool,
-    name: String,
-    server: String,
-    password: String,
-    sni: String,
-    paths: usize,
-}
-
-fn parse_lanes(text: &str) -> Vec<LaneCfg> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let mut it = line.split('\u{1f}');
-        let (Some(name), Some(server), Some(password), Some(sni), Some(paths)) =
-            (it.next(), it.next(), it.next(), it.next(), it.next())
-        else { continue; };
-        if name.trim().is_empty() || server.trim().is_empty() || password.is_empty() {
-            continue;
-        }
-        out.push(LaneCfg {
-            fec: it.next() != Some("false"),
-            name: name.trim().to_string(),
-            server: server.trim().to_string(),
-            password: password.to_string(),
-            sni: if sni.trim().is_empty() { "www.cloudflare.com".into() } else { sni.trim().to_string() },
-            paths: paths.trim().parse().unwrap_or(1).clamp(1, tsubasa_core::tunnel::MAX_PATHS),
-        });
-    }
-    out
 }
 
 /// Password is normally Argon2id-derived here. NetworkExtension gives a
@@ -282,6 +258,7 @@ fn run_engine(server: String, password: String, sni: String, rules_text: String,
     for i in 0..lane_tunnels.len() { tokens.push(token.wrapping_add((i + 1) as u32)); }
     let mut fetch_job: Option<FetchDrive> = None;
     let mut reconnects = 0u64;
+    let mut wait_fds = Vec::new();
 
     READY.store(1, Ordering::SeqCst);
     let mut tun_in = 0u64; let mut tun_out = 0u64; let mut sfx = 0u64; let mut sfrx = 0u64;
@@ -514,7 +491,8 @@ fn run_engine(server: String, password: String, sni: String, rules_text: String,
         // (conn timers, tunnel keepalive, reconnect, next stats refresh)
         // drops idle CPU to near zero and shortens retransmit latency.
         let now = Instant::now();
-        let mut wait = Duration::from_millis(if did_work { 1 } else { 50 });
+        let mut wait = Duration::from_millis(if did_work { 1 } else if tsubasa_core::direct::active() > 0 || fetch_job.is_some() || tunnel.reconnecting() || dns_desk.has_pending() { 10 } else { 1000 });
+        wait = wait.min(Duration::from_secs(1).saturating_sub(last.elapsed()));
         for c in conns.iter_mut() {
             if let Some(dl) = c.next_deadline(now) {
                 let due = dl.saturating_duration_since(now);
@@ -529,7 +507,10 @@ fn run_engine(server: String, password: String, sni: String, rules_text: String,
             wait = Duration::from_micros(250);
         }
         if !wait.is_zero() {
-            thread::sleep(wait);
+            if let Some(wake) = event_wake() {
+                let sockets = tunnel.raw_fds().into_iter().chain(lane_tunnels.iter().flat_map(Tunnel::raw_fds));
+                if wake.wait(sockets, wait, &mut wait_fds).is_err() { thread::sleep(Duration::from_millis(1)); }
+            } else { thread::sleep(wait.min(Duration::from_millis(10))); }
         }
     }
     log("stopped");
@@ -563,6 +544,7 @@ pub extern "C" fn ym_start_ex(server: *const c_char, password: *const c_char, sn
     // spawn, with the newer engine clearing the stop flag the older one set.
     let _guard = START_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
     STOP.store(true, Ordering::SeqCst);
+    wake_engine();
     let slot = ENGINE.get_or_init(|| Mutex::new(None));
     let old = slot.lock().ok().and_then(|mut g| g.take());
     if let Some(h) = old { let _ = h.join(); }
@@ -612,6 +594,7 @@ pub extern "C" fn ym_input(ptr: *const u8, len: usize) -> i32 {
         if q.len() > 4096 || bytes + p.len() > 8 * 1024 * 1024 { return -1; }
         IN_BYTES.fetch_add(p.len(), Ordering::Relaxed);
         q.push_back(p);
+        wake_engine();
         0
     } else { -1 }
 }
@@ -794,6 +777,7 @@ pub extern "C" fn ym_running() -> i32 {
 pub extern "C" fn ym_stop() {
     let _guard = START_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
     STOP.store(true, Ordering::SeqCst);
+    wake_engine();
 }
 
 #[no_mangle]

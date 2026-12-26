@@ -3,6 +3,7 @@
 //! with the fd the VpnService built and the server settings; the loop runs
 //! on its own thread until `nativeStop`.
 
+use tsubasa_core::config::{TunnelConfig as TunCfg, LaneConfig as LaneCfg, parse_tunnel_config as parse_tun_cfg, parse_lanes};
 use std::collections::VecDeque;
 use std::net::UdpSocket;
 use std::os::fd::RawFd;
@@ -456,70 +457,6 @@ fn scan_adjacent_port(server: &str, psk: [u8; 32], sni: &str) -> Option<String> 
 /// string instead of 15 positional arguments (Kotlin has two shells with
 /// different parameter lists — a positional mismatch there was a startup
 /// crash; JSON makes a missing field default instead of shifting every arg).
-#[derive(Clone, serde::Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct TunCfg {
-    server: String,
-    password: String,
-    sni: String,
-    split: String,
-    tun_addr: String,
-    domestic: String,
-    paths: usize,
-    #[serde(rename = "rules")]
-    rules_text: String,
-    fallback: String,
-    #[serde(rename = "lanes")]
-    lanes_text: String,
-    mtu: usize,
-    fec: bool,
-    look: String,
-    transport: String,
-}
-
-impl Default for TunCfg {
-    fn default() -> Self {
-        TunCfg {
-            server: String::new(),
-            password: String::new(),
-            sni: "www.cloudflare.com".into(),
-            split: "rule".into(),
-            tun_addr: String::new(),
-            domestic: "cn".into(),
-            paths: 1,
-            rules_text: String::new(),
-            fallback: String::new(),
-            lanes_text: String::new(),
-            mtu: 1380,
-            fec: true,
-            look: "quic".into(),
-            transport: "auto".into(),
-        }
-    }
-}
-
-fn parse_tun_cfg(json: &str) -> Result<TunCfg, String> {
-    let mut cfg: TunCfg = serde_json::from_str(json).map_err(|_| "invalid tunnel JSON")?;
-    if cfg.server.trim().is_empty() || cfg.password.is_empty() {
-        return Err("server and password are required".into());
-    }
-    if cfg.sni.trim().is_empty() { cfg.sni = TunCfg::default().sni; }
-    if cfg.split.trim().is_empty() { cfg.split = "rule".into(); }
-    cfg.paths = cfg.paths.clamp(1, tsubasa_core::tunnel::MAX_PATHS);
-    cfg.mtu = cfg.mtu.clamp(576, 1500);
-    Ok(cfg)
-}
-
-#[derive(Clone)]
-struct LaneCfg {
-    fec: bool,
-    name: String,
-    server: String,
-    password: String,
-    sni: String,
-    paths: usize,
-}
-
 /// A switch requested while the tunnel is up. The primary handshake and any
 /// new lane handshakes happen on a worker thread; the old default/lane
 /// tunnels stay alive for the TCP flows already bound to them.
@@ -550,29 +487,6 @@ struct HotUp {
     lanes: Vec<(String, Tunnel, bool)>,
 }
 
-fn parse_lanes(text: &str) -> Vec<LaneCfg> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let mut it = line.split('\u{1f}');
-        let (Some(name), Some(server), Some(password), Some(sni), Some(paths)) =
-            (it.next(), it.next(), it.next(), it.next(), it.next())
-        else {
-            continue;
-        };
-        if name.trim().is_empty() || server.trim().is_empty() || password.is_empty() {
-            continue;
-        }
-        out.push(LaneCfg {
-            fec: it.next() != Some("false"),
-            name: name.trim().to_string(),
-            server: server.trim().to_string(),
-            password: password.to_string(),
-            sni: if sni.trim().is_empty() { "www.cloudflare.com".into() } else { sni.trim().to_string() },
-            paths: paths.trim().parse().unwrap_or(1).clamp(1, tsubasa_core::tunnel::MAX_PATHS),
-        });
-    }
-    out
-}
 
 fn bind_udp_for(target: &str) -> std::io::Result<UdpSocket> {
     if target.trim_start().starts_with('[') {
@@ -884,6 +798,8 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
     let mut fetch_job: Option<fetch::FetchDrive> = None;
     let mut tun_pending: VecDeque<Vec<u8>> = VecDeque::new();
     let mut lanes_now = lanes_text.to_string();
+    let mut fds: Vec<libc::pollfd> = Vec::new();
+    let mut lane_fd_ranges = Vec::new();
     let mut primary_relay = fallback.to_owned();
     let mut candidate = String::new();
     let mut draining: VecDeque<(u8, String, StdInstant)> = VecDeque::new();
@@ -1188,7 +1104,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
                 wait_ms = wait_ms.min(due.max(1));
             }
         }
-        let mut fds: Vec<libc::pollfd> = Vec::with_capacity(2 + tunnel.path_count());
+        fds.clear();
         let mut tun_events = libc::POLLIN;
         if !tun_pending.is_empty() {
             tun_events |= libc::POLLOUT;
@@ -1203,7 +1119,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
         // stall instead of waiting the full 1000 ms idle tick.
         let main_paths = tunnel.raw_fds();
         let main_fd_end = fds.len() + main_paths.len();
-        for sfd in tunnel.raw_fds() {
+        for sfd in main_paths {
             fds.push(libc::pollfd {
                 fd: sfd,
                 events: libc::POLLIN,
@@ -1214,7 +1130,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
         // only the main tunnel's paths were in the set, so a lane reply
         // waited for the next timer or the 1 s idle tick (and lane
         // retransmits / FEC repairs were delayed by it).
-        let mut lane_fd_ranges: Vec<(usize, usize)> = Vec::with_capacity(lane_tunnels.len());
+        lane_fd_ranges.clear();
         for lt in lane_tunnels.iter() {
             let start = fds.len();
             for sfd in lt.raw_fds() {

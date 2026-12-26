@@ -266,6 +266,7 @@ pub struct NetStack {
     retired: Vec<bool>,
     /// Peak bytes held in flow buffers (to_app + to_conn) this session.
     peak_buffer_bytes: usize,
+    buffer_budget: usize,
     /// How many times a flow hit the byte budget and paused reading.
     backpressure_events: u64,
 }
@@ -343,6 +344,7 @@ impl NetStack {
             reclaimable: Vec::new(),
             retired: Vec::new(),
             peak_buffer_bytes: 0,
+            buffer_budget: max_flows.saturating_mul(MAX_FLOW_BUFFER).min(MAX_STACK_BUFFER),
             backpressure_events: 0,
         }
     }
@@ -699,7 +701,7 @@ impl NetStack {
             let sock = sockets.get_mut::<tcp::Socket>(f.handle);
             let st = sock.state();
             let prior = f.to_conn.len() + f.to_app.len();
-            let mut budget = MAX_STACK_BUFFER.saturating_sub(buffered);
+            let mut budget = self.buffer_budget.saturating_sub(buffered);
             // App -> path: read first, so the name sniff can see it before
             // the flow is routed. Bounded: a flow whose path buffers are
             // already at MAX_FLOW_BUFFER stops reading until they drain.

@@ -785,6 +785,8 @@ dependencies = [
  "rand_core",
  "ring",
  "rustls",
+ "serde",
+ "serde_json",
  "sha2",
  "smoltcp",
  "thiserror 1.0.69",

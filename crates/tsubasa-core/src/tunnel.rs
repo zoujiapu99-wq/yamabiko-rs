@@ -965,18 +965,15 @@ impl Tunnel {
             events: 0,
             revents: 0,
         }; MAX_PATHS];
-        let active: Vec<usize> = self
-            .socks
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| s.as_ref().map(|_| i))
-            .take(MAX_PATHS)
-            .collect();
-        let count = active.len();
+        let mut active = [0usize; MAX_PATHS];
+        let mut count = 0;
+        for (i, sock) in self.socks.iter().enumerate().take(MAX_PATHS) {
+            if sock.is_some() { active[count] = i; count += 1; }
+        }
         if count == 0 {
             return (ips, streams);
         }
-        for (slot, &i) in active.iter().enumerate() {
+        for (slot, &i) in active[..count].iter().enumerate() {
             if let Some(s) = self.socks[i].as_ref() {
                 fds[slot] = libc::pollfd {
                     fd: s.as_raw_fd(),

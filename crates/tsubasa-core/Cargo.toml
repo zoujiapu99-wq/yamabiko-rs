@@ -19,3 +19,5 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "0.26"
 rand_core = { version = "0.6", features = ["getrandom"] }
 smoltcp = { version = "0.12", default-features = false, features = ["std", "proto-ipv4", "proto-ipv6", "socket-tcp", "medium-ip"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
