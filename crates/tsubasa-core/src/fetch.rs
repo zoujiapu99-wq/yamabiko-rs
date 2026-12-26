@@ -90,6 +90,7 @@ impl FetchJob {
 pub fn submit(job: Arc<FetchJob>) {
     if let Ok(mut q) = QUEUE.lock() {
         q.push(job);
+        crate::engine::notify();
     }
 }
 
@@ -184,6 +185,11 @@ impl FetchDrive {
             tls_sent: 0,
             tls_init: false,
         }
+    }
+
+    pub fn next_deadline(&self) -> Instant {
+        if self.stream == 0 { return Instant::now(); }
+        self.started + std::time::Duration::from_millis(self.job.timeout_ms + 1)
     }
 
     /// One turn: drive the stream and return the result JSON once finished.

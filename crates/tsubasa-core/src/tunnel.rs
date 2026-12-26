@@ -397,6 +397,7 @@ impl Tunnel {
                             s.set_read_timeout(None).ok();
                             s.set_nonblocking(true).ok();
                             let _ = tx.send((path_id, s));
+                            crate::engine::notify();
                         }
                     });
             }
@@ -775,6 +776,7 @@ impl Tunnel {
             .spawn(move || {
                 let r = Self::connect_look_paths(sock, psk, &sni, Duration::from_secs(6), paths);
                 let _ = tx.send(r);
+                crate::engine::notify();
             });
         self.reconnect_rx = Some(rx);
         self.reconnect_started = Instant::now();
@@ -900,27 +902,7 @@ impl Tunnel {
         if self.dead_flag {
             return None;
         }
-        if self.reconnecting() || self.reconnect_rx.is_some() {
-            return Some(Instant::now() + Duration::from_millis(100));
-        }
-        let mut best: Option<Instant> = None;
-        let mut cand = |d: Duration| {
-            let t = Instant::now() + d;
-            best = Some(match best {
-                Some(b) if b < t => b,
-                _ => t,
-            });
-        };
-        if self.paths.len() != self.socks.len() {
-            // pending path handshakes attach as they land
-            cand(Duration::from_millis(50));
-        }
-        if let Some(t) = self.last_out.checked_add(Duration::from_secs(15)) {
-            if t > Instant::now() {
-                cand(t.duration_since(Instant::now()));
-            }
-        }
-        best
+        Some(self.last_out + Duration::from_secs(15))
     }
 
     pub fn idle_tick(&mut self, _wait: Duration) {

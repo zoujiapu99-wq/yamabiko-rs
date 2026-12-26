@@ -124,6 +124,7 @@ impl DnsDesk {
         let spawned = thread::Builder::new()
             .name("tsubasa-dns".into())
             .spawn(move || {
+                let _notify = crate::engine::NotifyOnDrop;
                 while let Ok(job) = job_rx.recv() {
                     let response =
                         query_domestic_with(&worker_resolvers, &job.query, QUERY_WAIT);
@@ -136,6 +137,7 @@ impl DnsDesk {
                     {
                         break;
                     }
+                    crate::engine::notify();
                 }
             })
             .is_ok();

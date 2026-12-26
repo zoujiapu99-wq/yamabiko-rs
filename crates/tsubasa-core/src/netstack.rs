@@ -665,6 +665,12 @@ impl NetStack {
         self.dev.rx.push_back(pkt.to_vec());
     }
 
+    pub fn next_deadline(&mut self, now: StdInstant) -> Option<StdInstant> {
+        let ts = SmolInstant::from_millis(now.duration_since(self.t0).as_millis() as i64);
+        self.iface.poll_delay(ts, &self.sockets)
+            .map(|delay| now + std::time::Duration::from_millis(delay.total_millis()))
+    }
+
     /// Run the stack and the stream relay. Returns IPv4 packets for the TUN.
     pub fn poll(&mut self, now: StdInstant, conns: &mut [Conn]) -> Vec<Vec<u8>> {
         let ts = SmolInstant::from_millis(now.duration_since(self.t0).as_millis() as i64);

@@ -9,7 +9,7 @@ use std::ffi::{CStr, CString};
 use std::net::UdpSocket;
 use std::os::raw::c_char;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,13 @@ static START_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 /// Kept as a global so `ym_start_ex`'s C ABI does not grow another parameter
 /// (existing Swift callers compiled against Bridging.h keep working).
 static FEC_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static READY_SIGNAL: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+static STATS_REQUESTED: AtomicBool = AtomicBool::new(true);
+fn publish_ready(value: i32) {
+    let _guard = READY_SIGNAL.0.lock().unwrap_or_else(|e| e.into_inner());
+    READY.store(value, Ordering::SeqCst);
+    READY_SIGNAL.1.notify_all();
+}
 static READY: AtomicI32 = AtomicI32::new(0);
 static IN_Q: OnceLock<Mutex<VecDeque<Vec<u8>>>> = OnceLock::new();
 static IN_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -95,7 +102,7 @@ fn log(s: &str) {
 fn set_err(s: String) {
     log(&s);
     if let Ok(mut g) = err().lock() { *g = s; }
-    READY.store(-1, Ordering::SeqCst);
+    publish_ready(-1);
 }
 
 fn cstr(p: *const c_char) -> String {
@@ -259,14 +266,16 @@ fn run_engine(server: String, password: String, sni: String, rules_text: String,
     let mut fetch_job: Option<FetchDrive> = None;
     let mut reconnects = 0u64;
     let mut wait_fds = Vec::new();
+    let mut timers = tsubasa_core::engine::TimerQueue::default();
+    tsubasa_core::engine::set_notifier(Arc::new(wake_engine));
 
-    READY.store(1, Ordering::SeqCst);
+    publish_ready(1);
     let mut tun_in = 0u64; let mut tun_out = 0u64; let mut sfx = 0u64; let mut sfrx = 0u64;
     let mut tx_bytes = 0u64; let mut rx_bytes = 0u64;
     let mut sfx_bytes = 0u64; let mut sfrx_bytes = 0u64;
     let mut raw_tx_bytes = 0u64; let mut raw_rx_bytes = 0u64;
     let mut tcp_in = 0u64; let v6_skipped = 0u64;
-    let mut last = Instant::now();
+
     while !STOP.load(Ordering::Relaxed) {
         if fetch_job.is_none() {
             if let Ok(mut q) = fetch::QUEUE.lock() {
@@ -385,7 +394,6 @@ fn run_engine(server: String, password: String, sni: String, rules_text: String,
         // engine thread only advances the state machine each turn.
         let mut fetch_done: Option<String> = None;
         if let Some(f) = fetch_job.as_mut() {
-            did_work = true;
             let now = Instant::now();
             fetch_done = f.step(&mut conns[0], now);
         }
@@ -412,8 +420,7 @@ fn run_engine(server: String, password: String, sni: String, rules_text: String,
                 if q.len() > 4096 { let n = q.len() - 4096; q.drain(0..n); }
             }
         }
-        if last.elapsed() >= Duration::from_millis(1000) {
-            last = Instant::now();
+        if STATS_REQUESTED.swap(false, Ordering::AcqRel) {
             let st = conns[0].stats();
             let loss = if st.loss.is_finite() && st.loss > 0.0 { st.loss } else { 0.0 };
             let bw = if st.bandwidth.is_finite() && st.bandwidth > 0.0 { st.bandwidth } else { 0.0 };
@@ -485,32 +492,25 @@ fn run_engine(server: String, password: String, sni: String, rules_text: String,
                 }
             }
         }
-        // Sleep until the next timer that matters instead of a fixed
-        // 250µs/1ms tick. The old loop woke 1000 times a second idle and
-        // 4000 times a second under load: sleeping on the nearest deadline
-        // (conn timers, tunnel keepalive, reconnect, next stats refresh)
-        // drops idle CPU to near zero and shortens retransmit latency.
         let now = Instant::now();
-        let mut wait = Duration::from_millis(if did_work { 1 } else if tsubasa_core::direct::active() > 0 || fetch_job.is_some() || tunnel.reconnecting() || dns_desk.has_pending() { 10 } else { 1000 });
-        wait = wait.min(Duration::from_secs(1).saturating_sub(last.elapsed()));
-        for c in conns.iter_mut() {
-            if let Some(dl) = c.next_deadline(now) {
-                let due = dl.saturating_duration_since(now);
-                if due < wait { wait = due; }
+        timers.clear();
+        for c in &mut conns { timers.schedule(c.next_deadline(now)); }
+        timers.schedule(tunnel.next_deadline());
+        for lane in &lane_tunnels { timers.schedule(lane.next_deadline()); }
+        timers.schedule(net.next_deadline(now));
+        if let Some(job) = &fetch_job { timers.schedule(Some(job.next_deadline())); }
+        // Work can create relay output after the stack pass. Drain it once
+        // before blocking; the next quiet pass waits solely on deadlines.
+        if did_work { timers.schedule(Some(now)); }
+        let Some(wake) = event_wake() else {
+            set_err("cannot create engine event socket".into());
+            break;
+        };
+        let sockets = tunnel.raw_fds().into_iter().chain(lane_tunnels.iter().flat_map(Tunnel::raw_fds));
+        if let Err(error) = wake.wait(sockets, timers.timeout(now), &mut wait_fds) {
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                set_err(format!("event wait: {error}")); break;
             }
-        }
-        if let Some(dl) = tunnel.next_deadline() {
-            let due = dl.saturating_duration_since(now);
-            if due < wait { wait = due; }
-        }
-        if wait < Duration::from_micros(250) {
-            wait = Duration::from_micros(250);
-        }
-        if !wait.is_zero() {
-            if let Some(wake) = event_wake() {
-                let sockets = tunnel.raw_fds().into_iter().chain(lane_tunnels.iter().flat_map(Tunnel::raw_fds));
-                if wake.wait(sockets, wait, &mut wait_fds).is_err() { thread::sleep(Duration::from_millis(1)); }
-            } else { thread::sleep(wait.min(Duration::from_millis(10))); }
         }
     }
     log("stopped");
@@ -518,7 +518,7 @@ fn run_engine(server: String, password: String, sni: String, rules_text: String,
         f.job.deliver("{\"ok\":false,\"error\":\"tunnel stopped\"}".to_string());
     }
     fetch::fail_queue("tunnel stopped");
-    READY.store(0, Ordering::SeqCst);
+    publish_ready(0);
 }
 
 /// Set the node-level FEC switch (true = generate stripes, false = off).
@@ -565,7 +565,7 @@ pub extern "C" fn ym_start_ex(server: *const c_char, password: *const c_char, sn
     let old = slot.lock().ok().and_then(|mut g| g.take());
     if let Some(h) = old { let _ = h.join(); }
     STOP.store(false, Ordering::SeqCst);
-    READY.store(0, Ordering::SeqCst);
+    publish_ready(0);
     if let Ok(mut g) = err().lock() { g.clear(); }
     for slot in [stats(), flows_json(), decisions_json(), hosts_json(), apps_json()] {
         if let Ok(mut g) = slot.lock() { g.clear(); }
@@ -592,13 +592,11 @@ pub extern "C" fn ym_start_ex(server: *const c_char, password: *const c_char, sn
 
 #[no_mangle]
 pub extern "C" fn ym_wait_ready(ms: i32) -> i32 {
-    let end = Instant::now() + Duration::from_millis(ms.max(0) as u64);
-    loop {
-        let r = READY.load(Ordering::SeqCst);
-        if r != 0 { return r; }
-        if Instant::now() >= end { return 0; }
-        thread::sleep(Duration::from_millis(10));
-    }
+    let guard = READY_SIGNAL.0.lock().unwrap_or_else(|e| e.into_inner());
+    let _result = READY_SIGNAL.1.wait_timeout_while(guard,
+        Duration::from_millis(ms.max(0) as u64), |_| READY.load(Ordering::SeqCst) == 0)
+        .unwrap_or_else(|e| e.into_inner());
+    READY.load(Ordering::SeqCst)
 }
 
 #[no_mangle]
@@ -815,6 +813,8 @@ pub extern "C" fn ym_logs() -> *const c_char {
 
 #[no_mangle]
 pub extern "C" fn ym_stats() -> *const c_char {
+    STATS_REQUESTED.store(true, Ordering::Release);
+    wake_engine();
     let text = stats().lock().map(|g| g.clone()).unwrap_or_default();
     let owned = if text.is_empty() { "{}".to_string() } else { text };
     tls_c(&STATS_C, &owned)

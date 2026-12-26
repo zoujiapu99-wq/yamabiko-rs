@@ -61,3 +61,48 @@ mod wake {
 }
 #[cfg(unix)]
 pub use wake::EventWake;
+
+/// A rebuilt deadline queue has no stale entries after replacing a connection.
+#[derive(Default)]
+pub struct TimerQueue(std::collections::BinaryHeap<std::cmp::Reverse<std::time::Instant>>);
+impl TimerQueue {
+    pub fn clear(&mut self) { self.0.clear(); }
+    pub fn schedule(&mut self, deadline: Option<std::time::Instant>) {
+        if let Some(deadline) = deadline { self.0.push(std::cmp::Reverse(deadline)); }
+    }
+    pub fn next_deadline(&self) -> Option<std::time::Instant> { self.0.peek().map(|d| d.0) }
+    pub fn timeout(&self, now: std::time::Instant) -> std::time::Duration {
+        self.next_deadline().map_or(std::time::Duration::from_secs(i32::MAX as u64 / 1000),
+            |due| due.saturating_duration_since(now))
+    }
+}
+
+type Notifier = std::sync::Arc<dyn Fn() + Send + Sync>;
+static NOTIFIER: std::sync::Mutex<Option<Notifier>> = std::sync::Mutex::new(None);
+/// One engine owns the process data plane; workers publish before notifying it.
+pub fn set_notifier(notifier: Notifier) {
+    *NOTIFIER.lock().unwrap_or_else(|e| e.into_inner()) = Some(notifier);
+}
+pub fn notify() {
+    let callback = NOTIFIER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(callback) = callback { callback(); }
+}
+pub struct NotifyOnDrop;
+impl Drop for NotifyOnDrop { fn drop(&mut self) { notify(); } }
+
+#[cfg(test)]
+mod timer_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    #[test]
+    fn nearest_deadline_and_replacement() {
+        let now = Instant::now();
+        let mut timers = TimerQueue::default();
+        timers.schedule(Some(now + Duration::from_secs(15)));
+        timers.schedule(Some(now + Duration::from_millis(2)));
+        assert_eq!(timers.timeout(now), Duration::from_millis(2));
+        assert_eq!(timers.timeout(now + Duration::from_secs(1)), Duration::ZERO);
+        timers.clear();
+        assert!(timers.next_deadline().is_none());
+    }
+}

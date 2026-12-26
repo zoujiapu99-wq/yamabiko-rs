@@ -73,6 +73,17 @@ pub struct Direct {
     shutdown: Arc<dyn Fn() + Send + Sync>,
 }
 
+// Disconnect must become observable before waking the data plane, including
+// early DNS/connect failures. A separate drop guard can notify too soon.
+struct DownloadSender(Option<SyncSender<Vec<u8>>>);
+impl std::ops::Deref for DownloadSender {
+    type Target = SyncSender<Vec<u8>>;
+    fn deref(&self) -> &Self::Target { self.0.as_ref().unwrap() }
+}
+impl Drop for DownloadSender {
+    fn drop(&mut self) { drop(self.0.take()); crate::engine::notify(); }
+}
+
 impl Direct {
     /// Return bytes consumed and whether the reader reached EOF.
     pub(crate) fn drain_into(&mut self, out: &mut Vec<u8>, limit: usize) -> (usize, bool) {
@@ -129,6 +140,7 @@ pub fn dial(target: &str) -> Direct {
             shutdown: Arc::new(|| {}),
         };
     };
+    let to_app = DownloadSender(Some(to_app));
     let t = target.to_string();
     // The socket clone that close() shuts down. Filled in by the dial thread.
     let owned: Arc<std::sync::Mutex<Option<TcpStream>>> = Arc::new(std::sync::Mutex::new(None));
@@ -146,6 +158,7 @@ pub fn dial(target: &str) -> Direct {
     let _ = std::thread::Builder::new()
         .name("tsubasa-direct".into())
         .spawn(move || {
+            let _notify = crate::engine::NotifyOnDrop;
             let _slot = slot;
             if cancelled.load(Ordering::Acquire) { return; }
             let Some(addr) = resolve(&t) else {
@@ -171,6 +184,7 @@ pub fn dial(target: &str) -> Direct {
                 .name("tsubasa-direct-w".into())
                 .spawn(move || {
                     for chunk in from_app {
+                        crate::engine::notify();
                         if w.write_all(&chunk).is_err() {
                             break;
                         }
@@ -186,7 +200,7 @@ pub fn dial(target: &str) -> Direct {
                         let mut chunk = buf[..n].to_vec();
                         while !cancelled.load(Ordering::Acquire) {
                             match to_app.try_send(chunk) {
-                                Ok(()) => break,
+                                Ok(()) => { crate::engine::notify(); break; },
                                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break 'read,
                                 Err(std::sync::mpsc::TrySendError::Full(b)) => {
                                     chunk = b;
@@ -202,6 +216,7 @@ pub fn dial(target: &str) -> Direct {
             // Reader done: dropping `to_app` tells the loop the far end is over;
             // the writer stops when the loop drops the sender (or the app's FIN).
             drop(to_app);
+            crate::engine::notify();
             if let Some(w) = writer {
                 let _ = w.join();
             }
