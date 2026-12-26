@@ -286,6 +286,18 @@ impl Tunnel {
         timeout: Duration,
         paths: usize,
     ) -> Result<Tunnel, String> {
+        Self::connect_cancellable(sock, psk, sni, timeout, paths, || false)
+    }
+
+    pub fn connect_cancellable(
+        sock: UdpSocket,
+        psk: [u8; 32],
+        sni: &str,
+        timeout: Duration,
+        paths: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Tunnel, String> {
+        if cancelled() { return Err("cancelled".into()); }
         Self::tune_udp(&sock);
         let n = paths.clamp(1, MAX_PATHS);
         let sni = { let s = sni.trim(); if s.is_empty() { "www.cloudflare.com" } else { s } };
@@ -299,11 +311,15 @@ impl Tunnel {
         let start = Instant::now();
         let mut wait = Duration::from_millis(300);
         let mut buf = [0u8; 4096];
+        let mut resend_at = start + wait;
         let session = loop {
+            if cancelled() { return Err("cancelled".into()); }
             if start.elapsed() >= timeout {
                 return Err("look handshake: no answer".into());
             }
-            let to = wait.min(timeout.saturating_sub(start.elapsed()));
+            let to = resend_at.saturating_duration_since(Instant::now())
+                .min(timeout.saturating_sub(start.elapsed()))
+                .min(Duration::from_millis(200));
             sock.set_read_timeout(Some(to.max(Duration::from_millis(1))))
                 .ok();
             match sock.recv(&mut buf) {
@@ -320,12 +336,14 @@ impl Tunnel {
                     Err(e) => return Err(format!("look handshake: {e}")),
                 },
                 Err(_) => {
+                    if Instant::now() < resend_at { continue; }
                     if let Ok(f) = hs.resend() {
                         for d in f {
                             let _ = sock.send(&d);
                         }
                     }
                     wait = (wait * 2).min(Duration::from_secs(2));
+                    resend_at = Instant::now() + wait;
                 }
             }
         };
@@ -898,6 +916,7 @@ impl Tunnel {
     }
 
     pub fn idle_tick(&mut self, _wait: Duration) {
+        self.expire_fragments();
         self.poll_pending_paths();
         if self.last_out.elapsed() >= Duration::from_secs(15) {
             for i in 0..self.socks.len() {
@@ -1121,28 +1140,27 @@ impl Tunnel {
     }
 
 
-    /// Add one FRAG part; when the message is whole and its inner frame is a
-    /// DATA (the only payload type the frame layer knows), its IP packet is
-    /// handed out. Parts from other message ids are considered oldest-first
-    /// and capped at FRAG_MAX_MESSAGES, so a flood of fragments cannot grow
-    /// memory without bound.
-    fn frag_into(&mut self, msg_id: u16, total: usize, off: u16, data: &[u8], out: &mut Vec<Vec<u8>>) {
-        // A stale partial message (parts stopped arriving for two seconds)
-        // is dropped so a reused msg_id does not combine old and new bytes.
-        if let Some(i) = self.frag_parts.iter().position(|m| m.msg_id == msg_id && m.first.elapsed() > Duration::from_secs(2)) {
-            if let Some(old) = self.frag_parts.remove(i) {
-                self.frag_drop += old.got as u64;
-            }
+    fn expire_fragments(&mut self) {
+        while self.frag_parts.front().is_some_and(|m| m.first.elapsed() >= Duration::from_secs(2)) {
+            self.frag_parts.pop_front();
+            self.frag_drop += 1;
         }
-        // A duplicate or overlapping part is ignored once the same offset
-        // is already present.
+    }
+
+    fn frag_into(&mut self, msg_id: u16, total: usize, off: u16, data: &[u8], out: &mut Vec<Vec<u8>>) {
+        self.expire_fragments();
+        let start = usize::from(off);
+        let end = start + data.len();
+        if data.is_empty() || total > FRAG_MAX_TOTAL || end > total {
+            self.frag_drop += 1;
+            return;
+        }
         let entry = match self.frag_parts.iter_mut().position(|m| m.msg_id == msg_id) {
             Some(i) => &mut self.frag_parts[i],
             None => {
                 if self.frag_parts.len() >= FRAG_MAX_MESSAGES {
-                    if let Some(old) = self.frag_parts.pop_front() {
-                        self.frag_drop += old.got as u64;
-                    }
+                    self.frag_parts.pop_front();
+                    self.frag_drop += 1;
                 }
                 self.frag_parts.push_back(FragMsg {
                     msg_id,
@@ -1158,7 +1176,11 @@ impl Tunnel {
             self.frag_drop += 1;
             return;
         }
-        if entry.parts.iter().any(|(o, _)| *o == off) {
+        // Disjoint in-bounds byte ranges with sum == total cover [0,total).
+        if entry.parts.iter().any(|(o, part)| {
+            let other = usize::from(*o);
+            start < other + part.len() && other < end
+        }) {
             self.frag_drop += 1;
             return;
         }
@@ -1174,7 +1196,11 @@ impl Tunnel {
         let mut parts = msg.parts;
         parts.sort_by_key(|(o, _)| *o);
         let mut whole = Vec::with_capacity(msg.total);
-        for (_, d) in parts {
+        for (off, d) in parts {
+            if usize::from(off) != whole.len() {
+                self.frag_drop += 1;
+                return;
+            }
             whole.extend_from_slice(&d);
         }
         self.frag_rebuilt += 1;
@@ -1225,11 +1251,8 @@ impl Tunnel {
                 }
             }
             Frame::FecRepair { .. } => {
-                // An outer repair datagram (frame 0x08): the FEC code lives in
-                // stream/stripe.rs on the STREAM channel. At the frame layer
-                // it is counted so the UI can tell "the server sent repairs"
-                // from "the stream rebuilt something", instead of being
-                // silently swallowed by the catch-all arm.
+                // Outer FEC repair/config frames are telemetry only. There
+                // is no outer decoder. STREAM FEC is handled independently.
                 self.fec_repair_rx += 1;
             }
             Frame::FecCfg { repairs, .. } => {
@@ -1426,8 +1449,6 @@ pub fn ipv4_len(ip: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::VecDeque;
-
     fn socket() -> Option<UdpSocket> {
         Some(UdpSocket::bind("127.0.0.1:0").unwrap())
     }
@@ -1466,12 +1487,35 @@ mod tests {
 
     #[test]
     fn frag_message_rebuilds_in_offset_order() {
-        let mut parts: Vec<(u16, Vec<u8>)> = vec![(20, vec![2u8; 20]), (0, vec![1u8; 20])];
-        parts.sort_by_key(|(o, _)| *o);
-        let whole: Vec<u8> = parts.into_iter().flat_map(|(_, d)| d).collect();
-        assert_eq!(whole.len(), 40);
-        assert_eq!(whole[0], 1);
-        assert_eq!(whole[39], 2);
+        let mut t = Tunnel::dead();
+        let frame = frame::build_data(b"example", 123, 0).unwrap();
+        let mut out = vec![];
+        let n = frame.len();
+        t.frag_into(1, n, 6, &frame[6..], &mut out);
+        t.frag_into(1, n, 6, &frame[6..], &mut out);
+        t.frag_into(1, n, 4, &frame[4..8], &mut out);
+        t.frag_into(1, n, 0, &frame[..4], &mut out);
+        t.frag_into(1, n, 4, &[], &mut out);
+        t.frag_into(1, n + 1, 4, &frame[4..6], &mut out);
+        assert!(out.is_empty());
+        assert_eq!(t.frag_rebuilt, 0);
+        assert_eq!(t.frag_drop, 4);
+        t.frag_into(1, n, 4, &frame[4..6], &mut out);
+        assert_eq!(out, [b"example"]);
+        assert_eq!(t.frag_rebuilt, 1);
+    }
+
+    #[test]
+    fn incomplete_fragments_expire_before_id_reuse() {
+        let mut t = Tunnel::dead();
+        let mut out = vec![];
+        t.frag_into(7, 8, 0, b"abcd", &mut out);
+        t.frag_parts[0].first -= Duration::from_secs(3);
+        t.idle_tick(Duration::ZERO);
+        assert!(t.frag_parts.is_empty());
+        t.frag_into(7, 8, 4, b"efgh", &mut out);
+        assert_eq!(t.frag_rebuilt, 0);
+        assert_eq!(t.frag_drop, 1);
     }
 
     #[test]

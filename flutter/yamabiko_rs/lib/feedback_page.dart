@@ -1,6 +1,6 @@
 // Marmot Rust — 问题反馈. Sent to the Cloudflare Worker feedback sink;
 // no token is embedded in the app.
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'app_state.dart';
 import 'feedback.dart';

@@ -31,6 +31,7 @@ const MAX_FLOWS: usize = 64;
 /// budget stops reading from its path (stream backpressure) or from the app
 /// (socket backpressure) until it drains. 256 KiB × 64 flows = 16 MiB worst
 /// case; typical flows stay far below.
+const MAX_STACK_BUFFER: usize = 16 * 1024 * 1024;
 const MAX_FLOW_BUFFER: usize = 256 * 1024;
 
 fn json_esc(s: &str) -> String {
@@ -166,7 +167,7 @@ struct Flow {
     /// Split route: dialled outside the tunnel when Some.
     direct: Option<Direct>,
     /// Whether the route decision has been made (after the name sniff).
-    decided: bool,
+    route: Option<Action>,
     created: StdInstant,
     /// The host name the sniff found, for the logs/diagnostics.
     domain: Option<String>,
@@ -372,14 +373,18 @@ impl NetStack {
     /// default tunnel is kept as a draining lane after a hot switch: its TCP
     /// streams stay on the old Conn while new flows use lane 0.
     pub fn remap_lane(&mut self, from: u8, to: u8) {
+        if from == to { return; }
+        self.set_lanes(self.lanes.max(usize::from(to) + 1));
+        self.retired.resize(self.lanes, false);
         for f in &mut self.flows {
-            if f.lane == from {
+            if f.stream != 0 && f.lane == from {
                 f.lane = to;
             }
         }
-        if from != to {
-            self.lane_flows[from as usize] = 0;
-            self.reclaimable.push(from);
+        self.lane_flows[to as usize] = std::mem::take(&mut self.lane_flows[from as usize]);
+        self.retired[to as usize] = std::mem::take(&mut self.retired[from as usize]);
+        for slot in &mut self.reclaimable {
+            if *slot == from { *slot = to; }
         }
     }
 
@@ -390,6 +395,7 @@ impl NetStack {
         let mut keep = Vec::new();
         for lane in self.reclaimable.drain(..) {
             if self.lane_flows.get(lane as usize).copied().unwrap_or(0) == 0 {
+                self.retired[lane as usize] = false;
                 out.push(lane);
             } else {
                 keep.push(lane);
@@ -406,6 +412,7 @@ impl NetStack {
             self.retired.resize(self.lane_flows.len(), false);
         }
         if let Some(r) = self.retired.get_mut(lane as usize) {
+            if !*r { self.reclaimable.push(lane); }
             *r = true;
         }
     }
@@ -628,7 +635,7 @@ impl NetStack {
                     lane: 0,
                     stream: 0,
                     direct: None,
-                    decided: false,
+                    route: None,
                     created: StdInstant::now(),
                     domain: None,
                     domestic,
@@ -685,19 +692,23 @@ impl NetStack {
         if retired.len() != self.lanes {
             retired.resize(self.lanes, false);
         }
+        let mut buffered: usize = flows.iter().map(|f| f.to_conn.len() + f.to_app.len()).sum();
         let mut peak = self.peak_buffer_bytes;
         let mut paused = self.backpressure_events;
         for (i, f) in flows.iter_mut().enumerate() {
             let sock = sockets.get_mut::<tcp::Socket>(f.handle);
             let st = sock.state();
+            let prior = f.to_conn.len() + f.to_app.len();
+            let mut budget = MAX_STACK_BUFFER.saturating_sub(buffered);
             // App -> path: read first, so the name sniff can see it before
             // the flow is routed. Bounded: a flow whose path buffers are
             // already at MAX_FLOW_BUFFER stops reading until they drain.
             if sock.may_recv() {
-                if f.to_conn.len() < MAX_FLOW_BUFFER {
-                    let room = MAX_FLOW_BUFFER - f.to_conn.len();
+                if budget > 0 && f.to_conn.len() < MAX_FLOW_BUFFER {
+                    let room = budget.min(MAX_FLOW_BUFFER - f.to_conn.len());
                     let _ = sock.recv(|buf| {
                         let take = buf.len().min(room);
+                        budget -= take;
                         f.to_conn.extend_from_slice(&buf[..take]);
                         (take, ())
                     });
@@ -705,12 +716,11 @@ impl NetStack {
                     paused += 1;
                 }
             }
-            if !f.decided && f.stream == 0 && f.direct.is_none() && st != TcpState::Listen && st != TcpState::Closed
+            if f.route.is_none() && f.stream == 0 && f.direct.is_none() && st != TcpState::Listen && st != TcpState::Closed
             {
                 // A flow is routed by name/address rules even when the
                 // default tunnel is down: "direct" and "block" do not need
                 // it. Only a tunnel action waits for a live Conn.
-                let lane_open = conns.get(f.lane as usize).map(|c| !c.is_closed()).unwrap_or(false);
                 let name_port = matches!(f.rport, 443 | 8443 | 80 | 8080 | 53);
                 let waited = now.saturating_duration_since(f.created);
                 let sniff = if name_port && waited < Duration::from_millis(600) {
@@ -719,7 +729,6 @@ impl NetStack {
                     Sniff::Done(None)
                 };
                 if let Sniff::Done(domain) = sniff {
-                    f.decided = true;
                     f.domain = domain.clone();
                     let host = f.domain.clone().unwrap_or_else(|| f.target.clone());
                     let mut trace_kind: &'static str = "default";
@@ -757,87 +766,52 @@ impl NetStack {
                         trace_value = value.clone();
                         trace_line = line;
                     }
-                    let mut took: &'static str = "tunnel";
-                    let mut lane_used: u8 = f.lane;
-                    let mut direct_failed = false;
-                    match by_rule {
-                        Some(Action::Block) => {
+                    let action = by_rule.unwrap_or_else(|| {
+                        if route.rule_mode && f.domestic {
+                            trace_kind = "country";
+                            trace_value = route.domestic.map(|cc| String::from_utf8_lossy(&cc).into_owned()).unwrap_or_default();
+                            Action::Direct
+                        } else {
+                            Action::Tunnel
+                        }
+                    });
+                    f.route = Some(action);
+                    let took = match action {
+                        Action::Block => {
                             sock.abort();
-                            took = "block";
+                            "block"
                         }
-                        Some(Action::Direct) => {
+                        // Neither explicit rules nor domestic routing opt in
+                        // to proxy fallback. Fail closed on slot exhaustion.
+                        Action::Direct => {
                             let d = direct::dial(&f.target);
-                            if d.to_net.is_some() { directs += 1; }
-                            if d.to_net.is_none() {
-                                // The local dial failed (slot full, connect
-                                // refused): fall back to the tunnel instead
-                                // of killing the app's flow.
-                                direct_failed = true;
-                            }
-                            f.direct = Some(d);
-                            f.directed = true;
-                            took = "direct";
-                        }
-                        Some(Action::Tunnel) => {
-                            if lane_open && !retired.get(f.lane as usize).copied().unwrap_or(true) {
-                                f.stream = conns[f.lane as usize].open(&f.target);
-                            }
-                        }
-                        Some(Action::Lane(lane)) => {
-                            let lane = (lane as usize).min(self.lanes - 1) as u8;
-                            f.lane = lane;
-                            lane_used = lane;
-                            if conns.get(lane as usize).map(|c| !c.is_closed()).unwrap_or(false)
-                                && !retired.get(lane as usize).copied().unwrap_or(true)
-                            {
-                                f.stream = conns[lane as usize].open(&f.target);
-                            }
-                        }
-                        None => {
-                            let direct_hit = route.rule_mode
-                                && match (f.remote, route.domestic) {
-                                    (IpAddress::Ipv4(a), Some(cc)) => crate::countries::contains(
-                                        std::str::from_utf8(&cc).unwrap_or(""),
-                                        a.octets(),
-                                    ),
-                                    _ => false,
-                                };
-                            if direct_hit {
-                                let d = direct::dial(&f.target);
-                                if d.to_net.is_some() { directs += 1; }
-                                if d.to_net.is_none() {
-                                    direct_failed = true;
-                                }
+                            if d.to_net.is_some() {
+                                directs += 1;
                                 f.direct = Some(d);
                                 f.directed = true;
-                                took = "direct";
-                                trace_kind = "country";
-                                trace_value = route
-                                    .domestic
-                                    .map(|cc| std::str::from_utf8(&cc).unwrap_or("").to_string())
-                                    .unwrap_or_default();
-                            } else if lane_open && !retired.get(f.lane as usize).copied().unwrap_or(true) {
-                                f.stream = conns[f.lane as usize].open(&f.target);
+                                "direct"
+                            } else {
+                                sock.abort();
+                                "direct-failed"
                             }
                         }
-                    }
-                    if direct_failed {
-                        // Local socket unavailable: prefer a live tunnel Conn.
-                        let mut lane = lane_used;
-                        if !conns.get(lane as usize).map(|c| !c.is_closed()).unwrap_or(false)
-                            || retired.get(lane as usize).copied().unwrap_or(true)
-                        {
-                            lane = 0;
-                            f.lane = 0;
+                        Action::Tunnel | Action::Lane(_) => {
+                            f.lane = if let Action::Lane(lane) = action { lane } else { 0 };
+                            let idx = usize::from(f.lane);
+                            if !retired.get(idx).copied().unwrap_or(true) {
+                                if let Some(conn) = conns.get_mut(idx) {
+                                    f.stream = conn.open(&f.target);
+                                }
+                            }
+                            if f.stream == 0 {
+                                sock.abort();
+                                "tunnel-failed"
+                            } else {
+                                lane_flows[idx] += 1;
+                                "tunnel"
+                            }
                         }
-                        f.direct = None;
-                        if conns.get(lane as usize).map(|c| !c.is_closed()).unwrap_or(false) {
-                            f.stream = conns[lane as usize].open(&f.target);
-                        }
-                        took = "tunnel";
-                        trace_kind = "direct-fallback";
-                        trace_value = "direct socket unavailable".into();
-                    }
+                    };
                     if decisions.len() >= 64 {
                         decisions.pop_front();
                     }
@@ -850,18 +824,9 @@ impl NetStack {
                         rule_value: trace_value,
                         rule_line: trace_line,
                     });
-                    if let Some(n) = lane_flows.get_mut(lane_used as usize) {
-                        *n += 1;
-                    }
                 }
             }
-            // Only flows that ride the default tunnel (no stream opened yet
-            // and no stream started) die with a closed Conn: a decided
-            // direct/block flow is independent of the tunnel's state.
-            let waiting_for_tunnel =
-                !f.decided || (f.stream == 0 && f.direct.is_none() && !f.directed);
-            if waiting_for_tunnel && conns.get(f.lane as usize).map(|c| c.is_closed()).unwrap_or(true)
-            {
+            if f.stream != 0 && conns[f.lane as usize].is_closed() {
                 sock.abort();
             }
             if let Some(d) = f.direct.as_mut() {
@@ -869,19 +834,15 @@ impl NetStack {
                     if let Some(tx) = d.to_net.as_ref() {
                         // try_send: a full writer queue means the far end is
                         // slow; keep the bytes here and retry next round.
-                        let n = f.to_conn.len() as u64;
-                        match tx.try_send(std::mem::take(&mut f.to_conn)) {
+                        let n = f.to_conn.len().min(16 * 1024);
+                        match tx.try_send(f.to_conn[..n].to_vec()) {
                             Ok(()) => {
-                                d_tx += n;
-                                f.tx += n;
+                                f.to_conn.drain(..n);
+                                d_tx += n as u64;
+                                f.tx += n as u64;
                             }
-                            Err(std::sync::mpsc::TrySendError::Full(bytes)) => {
-                                f.to_conn = bytes;
-                            }
-                            Err(std::sync::mpsc::TrySendError::Disconnected(bytes)) => {
-                                let _ = bytes;
-                                f.to_conn.clear();
-                            }
+                            Err(std::sync::mpsc::TrySendError::Full(_)) => paused += 1,
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => sock.abort(),
                         }
                     } else {
                         f.to_conn.clear();
@@ -910,29 +871,13 @@ impl NetStack {
                 f.app_fin = true;
             }
             // Path -> app.
-            let far_done = if let Some(d) = f.direct.as_ref() {
-                // Drain a bounded slice from the socket each round: a fast
-                // far end with a slow app keeps the backlog in the socket
-                // (kernel backpressure) instead of in `to_app`.
-                let mut taken = 0usize;
-                loop {
-                    if taken >= MAX_FLOW_BUFFER {
-                        break;
-                    }
-                    match d.from_net.try_recv() {
-                        Ok(b) => {
-                            taken += b.len();
-                            d_rx += b.len() as u64;
-                            f.rx += b.len() as u64;
-                            f.to_app.extend_from_slice(&b);
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                            f.rx_closed = true;
-                            break;
-                        }
-                    }
-                }
+            let room = MAX_FLOW_BUFFER.saturating_sub(f.to_app.len()).min(budget);
+            let far_done = if let Some(d) = f.direct.as_mut() {
+                if room == 0 { paused += 1; }
+                let (taken, eof) = d.drain_into(&mut f.to_app, room);
+                d_rx += taken as u64;
+                f.rx += taken as u64;
+                f.rx_closed |= eof;
                 f.rx_closed
             } else {
                 if f.stream != 0 && !conns[f.lane as usize].is_closed() {
@@ -942,7 +887,6 @@ impl NetStack {
                     // delivered, so the stream window stays closed until the
                     // app has the bytes — the old `read()` emptied the whole
                     // read queue and marked it consumed, losing flow control.
-                    let room = MAX_FLOW_BUFFER.saturating_sub(f.to_app.len());
                     if room > 0 {
                         let d = conns[f.lane as usize].read_into(f.stream, room, &mut f.to_app);
                         if d > 0 {
@@ -961,9 +905,8 @@ impl NetStack {
                 }
             }
             let held = f.to_app.len() + f.to_conn.len();
-            if held > peak {
-                peak = held;
-            }
+            buffered = buffered - prior + held;
+            peak = peak.max(buffered);
             // The far end's FIN -> FIN to the app once everything went.
             if (f.stream != 0 || f.direct.is_some())
                 && !f.far_fin
@@ -973,8 +916,9 @@ impl NetStack {
                 sock.close();
                 f.far_fin = true;
             }
-            if st == TcpState::Closed {
+            if sock.state() == TcpState::Closed {
                 if f.stream != 0 {
+                    lane_flows[f.lane as usize] -= 1;
                     if let Some(c) = conns.get_mut(f.lane as usize) {
                         if !c.is_closed() {
                             c.close_stream(f.stream);
@@ -987,9 +931,6 @@ impl NetStack {
                 f.direct = None;
                 f.stream = 0;
                 dead.push(i);
-                if let Some(n) = lane_flows.get_mut(f.lane as usize) {
-                    *n = n.saturating_sub(1);
-                }
             }
         }
         for f in flows.iter_mut() {
@@ -1036,12 +977,6 @@ impl NetStack {
         self.retired = retired;
         self.peak_buffer_bytes = peak;
         self.backpressure_events = paused;
-        for i in 0..self.retired.len() {
-            if self.retired[i] && self.lane_flows.get(i).copied().unwrap_or(0) == 0 {
-                self.reclaimable.push(i as u8);
-                self.retired[i] = false;
-            }
-        }
         std::mem::take(&mut self.dev.tx)
     }
 
@@ -1057,7 +992,7 @@ impl NetStack {
             if i > 0 {
                 out.push(',');
             }
-            let route = if !f.decided {
+            let route = if f.route.is_none() {
                 "pending"
             } else if f.direct.is_some() {
                 "direct"
@@ -1449,6 +1384,46 @@ mod tests {
         ip[24..40].copy_from_slice(&dst);
         ip.extend_from_slice(&tcp);
         ip
+    }
+
+    #[test]
+    fn switch_moves_only_live_streams_and_releases_old_lane() {
+        let mut net = NetStack::new([10, 9, 0, 2], None);
+        let new_conn = || Conn::new(crate::stream::Config { client: true, ..Default::default() });
+        let mut conns = vec![new_conn()];
+        net.input(&build_syn(40000, [1; 4], 8081, 1));
+        net.poll(StdInstant::now(), &mut conns);
+        assert_eq!(net.lane_flows, [1]);
+        conns.insert(0, new_conn());
+        net.retire_lane(0);
+        net.remap_lane(0, 1);
+        assert!(net.take_reclaimable().is_empty());
+        net.input(&build_syn(40001, [1; 4], 8081, 2));
+        net.poll(StdInstant::now(), &mut conns);
+        assert_eq!(net.lane_flows, [1, 1]);
+        let old = net.flows[0].stream;
+        conns[1].close();
+        assert!(conns[1].stream_finished(old));
+        net.poll(StdInstant::now(), &mut conns);
+        assert_eq!(net.take_reclaimable(), [1]);
+        assert!(net.take_reclaimable().is_empty());
+        assert_eq!(net.lane_flows, [1, 0]);
+        net.retire_lane(0);
+        net.remap_lane(0, 1);
+        assert_eq!(net.lane_flows, [0, 1]);
+    }
+
+    #[test]
+    fn closed_proxy_preserves_sniffing_and_does_not_count_failed_open() {
+        let mut net = NetStack::new([10, 9, 0, 2], None);
+        let mut conns = [Conn::new(Default::default())];
+        conns[0].close();
+        net.input(&build_syn(40000, [1; 4], 443, 1));
+        net.input(&build_syn(40001, [1; 4], 8081, 2));
+        net.poll(StdInstant::now(), &mut conns);
+        assert_eq!(net.lane_flows, [0]);
+        assert_eq!(net.flows(), 1);
+        assert!(net.flows[0].route.is_none());
     }
 
     #[test]

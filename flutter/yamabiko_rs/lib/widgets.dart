@@ -1,6 +1,6 @@
 // Yamabiko Android client — small shared widgets.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'app_state.dart';
 import 'design.dart';
@@ -51,7 +51,7 @@ class PageHeader extends StatelessWidget {
               ),
             ),
           ),
-          if (trailing != null) trailing!,
+          ?trailing,
         ],
       ),
     );
@@ -442,7 +442,7 @@ class _LiveBuilderState extends State<LiveBuilder> {
     super.didChangeDependencies();
     // TickerMode flips when the tab is shown again, and this widget is
     // rebuilt along with the page right after: that is the catch-up.
-    _active = TickerMode.of(context);
+    _active = TickerMode.valuesOf(context).enabled;
   }
 
   @override

@@ -27,7 +27,16 @@ static S_DIAG_JSON: std::sync::Mutex<String> = std::sync::Mutex::new(String::new
 static S_FEC: AtomicBool = AtomicBool::new(true);
 /// Successful background reconnects (main tunnel) since start.
 static S_RECONNECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn now_unix() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
 static S_SESSION: AtomicU32 = AtomicU32::new(0);
+/// Seconds since the current session was established (0 = none).
+static S_SESSION_AGE_S: AtomicU64 = AtomicU64::new(0);
+/// Wall-clock seconds when the current session started.
+static S_SESSION_START: AtomicU64 = AtomicU64::new(0);
 static S_TUN_IN: AtomicU64 = AtomicU64::new(0);
 static S_TUN_OUT: AtomicU64 = AtomicU64::new(0);
 static S_V6: AtomicU64 = AtomicU64::new(0);
@@ -54,6 +63,12 @@ static S_LOST: AtomicU64 = AtomicU64::new(0);
 static S_REBUILT: AtomicU64 = AtomicU64::new(0);
 static S_REPAIRED: AtomicU64 = AtomicU64::new(0);
 static S_REPAIRS: AtomicU64 = AtomicU64::new(0);
+static S_REPAIRS_LATE: AtomicU64 = AtomicU64::new(0);
+static S_REPAIRS_OVER: AtomicU64 = AtomicU64::new(0);
+static S_STRIPES: AtomicU64 = AtomicU64::new(0);
+static S_STRIPE_PKTS: AtomicU64 = AtomicU64::new(0);
+static S_RTT_P50_US: AtomicU64 = AtomicU64::new(0);
+static S_RTT_P95_US: AtomicU64 = AtomicU64::new(0);
 static S_BW: AtomicU64 = AtomicU64::new(0);
 static S_CC_MODE: AtomicU64 = AtomicU64::new(0);
 static S_DIRECTS: AtomicU64 = AtomicU64::new(0);
@@ -74,8 +89,8 @@ static S_FOREGROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// traffic, and the app waits on `switching` instead of trusting `up`.
 static S_SWITCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static S_SWITCH_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-/// Pending hot-switch request written by JNI and picked up by the tunnel loop.
-static HOT: std::sync::Mutex<Option<HotCfg>> = std::sync::Mutex::new(None);
+// Serializes owners of global telemetry without blocking JNI callers.
+static ENGINE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static S_ERR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static LOGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -92,6 +107,8 @@ fn reset_stats() {
         &S_RAW_TX_BYTES, &S_RAW_RX_BYTES,
         &S_RTT_US, &S_MIN_RTT_US, &S_LOSS_PM, &S_CWND, &S_SENT_PKTS, &S_DELIVERED,
         &S_LOST, &S_REBUILT, &S_REPAIRED, &S_REPAIRS, &S_BW, &S_CC_MODE,
+        &S_REPAIRS_LATE, &S_REPAIRS_OVER, &S_STRIPES, &S_STRIPE_PKTS,
+        &S_RTT_P50_US, &S_RTT_P95_US, &S_SESSION_AGE_S, &S_SESSION_START,
         &S_DIRECTS, &S_DIRECT_TX, &S_DIRECT_RX,
     ] {
         a.store(0, Ordering::Relaxed);
@@ -176,11 +193,12 @@ pub fn stats_json() -> String {
         .and_then(|g| g.clone())
         .unwrap_or_default();
     format!(
-        "{{\"up\":{},\"switching\":{},\"switch_err\":\"{}\",\"session\":\"{:08x}\",\"paths\":{},\"tun_in\":{},\"tun_out\":{},\"v6\":{},\"six_flows\":{},\"tcp_in\":{},\"flows\":{},\"sfx\":{},\"sfrx\":{},\"sent\":{},\"recv\":{},\"tx_bytes\":{},\"rx_bytes\":{},\"sfx_bytes\":{},\"sfrx_bytes\":{},\"raw_tx_bytes\":{},\"raw_rx_bytes\":{},\"rtt_us\":{},\"min_rtt_us\":{},\"loss_pm\":{},\"cwnd\":{},\"sent_pkts\":{},\"delivered\":{},\"lost\":{},\"rebuilt\":{},\"repaired\":{},\"repairs\":{},\"bw\":{},\"cc\":\"{}\",\"look\":\"{}\",\"fec\":{},\"direct_flows\":{},\"direct_tx\":{},\"direct_rx\":{},\"hops\":{},\"dns\":{},\"dns_decisions\":{},\"diag\":{},\"err\":\"{}\"}}",
+        "{{\"up\":{},\"switching\":{},\"switch_err\":\"{}\",\"session\":\"{:08x}\",\"session_age_s\":{},\"paths\":{},\"tun_in\":{},\"tun_out\":{},\"v6\":{},\"six_flows\":{},\"tcp_in\":{},\"flows\":{},\"sfx\":{},\"sfrx\":{},\"sent\":{},\"recv\":{},\"tx_bytes\":{},\"rx_bytes\":{},\"sfx_bytes\":{},\"sfrx_bytes\":{},\"raw_tx_bytes\":{},\"raw_rx_bytes\":{},\"rtt_us\":{},\"min_rtt_us\":{},\"loss_pm\":{},\"cwnd\":{},\"sent_pkts\":{},\"delivered\":{},\"lost\":{},\"rebuilt\":{},\"repaired\":{},\"repairs\":{},\"repairs_late\":{},\"repairs_over\":{},\"stripes\":{},\"stripe_pkts\":{},\"rtt_p50_us\":{},\"rtt_p95_us\":{},\"bw\":{},\"cc\":\"{}\",\"look\":\"{}\",\"fec\":{},\"direct_flows\":{},\"direct_tx\":{},\"direct_rx\":{},\"hops\":{},\"dns\":{},\"dns_decisions\":{},\"diag\":{},\"err\":\"{}\"}}",
         S_UP.load(Ordering::Relaxed),
         S_SWITCHING.load(Ordering::Relaxed),
         json_escape(&switch_err),
         S_SESSION.load(Ordering::Relaxed),
+        S_SESSION_AGE_S.load(Ordering::Relaxed),
         paths,
         S_TUN_IN.load(Ordering::Relaxed),
         S_TUN_OUT.load(Ordering::Relaxed),
@@ -208,6 +226,12 @@ pub fn stats_json() -> String {
         S_REBUILT.load(Ordering::Relaxed),
         S_REPAIRED.load(Ordering::Relaxed),
         S_REPAIRS.load(Ordering::Relaxed),
+        S_REPAIRS_LATE.load(Ordering::Relaxed),
+        S_REPAIRS_OVER.load(Ordering::Relaxed),
+        S_STRIPES.load(Ordering::Relaxed),
+        S_STRIPE_PKTS.load(Ordering::Relaxed),
+        S_RTT_P50_US.load(Ordering::Relaxed),
+        S_RTT_P95_US.load(Ordering::Relaxed),
         S_BW.load(Ordering::Relaxed),
         cc_name(S_CC_MODE.load(Ordering::Relaxed)),
         json_escape(&S_LOOK.lock().ok().and_then(|g| g.clone()).unwrap_or_default()),
@@ -248,19 +272,33 @@ fn log_push(msg: &str) {
     }
 }
 
+#[derive(Default)]
+struct Control {
+    stop: AtomicBool,
+    pending: std::sync::Mutex<Option<HotCfg>>,
+    released: std::sync::Mutex<Vec<String>>,
+}
+
+impl Control {
+    fn release(&self, addr: String) {
+        if !addr.is_empty() {
+            self.released.lock().unwrap().push(addr);
+        }
+    }
+}
+
 pub struct Session {
-    stop: Arc<AtomicBool>,
+    control: Arc<Control>,
     join: Option<JoinHandle<()>>,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(j) = self.join.take() {
-            // The loop polls the stop flag every round (<= 1 s idle, 10 ms
-            // active), so the join is short. `nativeStop` on a worker thread
-            // never blocks the Android main thread.
-            let _ = j.join();
+        self.control.stop.store(true, Ordering::Release);
+        if let Some(join) = self.join.take() {
+            let _ = std::thread::Builder::new().name("tun-stop".into()).spawn(move || {
+                let _ = join.join();
+            });
         }
     }
 }
@@ -415,7 +453,8 @@ fn scan_adjacent_port(server: &str, psk: [u8; 32], sni: &str) -> Option<String> 
 /// string instead of 15 positional arguments (Kotlin has two shells with
 /// different parameter lists — a positional mismatch there was a startup
 /// crash; JSON makes a missing field default instead of shifting every arg).
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct TunCfg {
     server: String,
     password: String,
@@ -424,8 +463,10 @@ struct TunCfg {
     tun_addr: String,
     domestic: String,
     paths: usize,
+    #[serde(rename = "rules")]
     rules_text: String,
     fallback: String,
+    #[serde(rename = "lanes")]
     lanes_text: String,
     mtu: usize,
     fec: bool,
@@ -454,93 +495,16 @@ impl Default for TunCfg {
     }
 }
 
-/// Minimal parser for the flat JSON object the Kotlin shells hand over to
-/// `nativeStartJson` / `nativeHotSwitchJson`. Reads string, number and bool
-/// values only; a missing key keeps its default and a malformed document
-/// yields the defaults (never panics).
-fn parse_tun_cfg(json: &str) -> TunCfg {
-    let mut cfg = TunCfg::default();
-    if let Some(v) = json_str(json, "server") { cfg.server = v; }
-    if let Some(v) = json_str(json, "password") { cfg.password = v; }
-    if let Some(v) = json_str(json, "sni") { if !v.trim().is_empty() { cfg.sni = v; } }
-    if let Some(v) = json_str(json, "split") { if !v.trim().is_empty() { cfg.split = v; } }
-    if let Some(v) = json_str(json, "tunAddr") { cfg.tun_addr = v; }
-    if let Some(v) = json_str(json, "domestic") { cfg.domestic = v; }
-    if let Some(v) = json_str(json, "rules") { cfg.rules_text = v; }
-    if let Some(v) = json_str(json, "fallback") { cfg.fallback = v; }
-    if let Some(v) = json_str(json, "lanes") { cfg.lanes_text = v; }
-    if let Some(v) = json_str(json, "look") { cfg.look = v; }
-    if let Some(v) = json_str(json, "transport") { cfg.transport = v; }
-    if let Some(v) = json_str(json, "paths") { if let Ok(n) = v.parse::<usize>() { cfg.paths = n.max(1); } }
-    if let Some(v) = json_str(json, "mtu") { if let Ok(n) = v.parse::<usize>() { cfg.mtu = n.max(576); } }
-    if let Some(v) = json_str(json, "fec") { cfg.fec = v != "false" && v != "0"; }
-    cfg
-}
-
-/// One string/number/bool field of a flat JSON object. Keys are matched as
-/// `"key":` exactly; nested objects are not supported (the shells send flat).
-fn json_str(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let bytes = json.as_bytes();
-    let mut pos = 0usize;
-    loop {
-        let at = json[pos..].find(&needle)? + pos;
-        pos = at + needle.len();
-        let before_ok = at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
-        let mut j = pos;
-        while j < bytes.len() && (bytes[j] as char).is_ascii_whitespace() { j += 1; }
-        if j < bytes.len() && bytes[j] == b':' && before_ok {
-            j += 1;
-            while j < bytes.len() && (bytes[j] as char).is_ascii_whitespace() { j += 1; }
-            if j >= bytes.len() { return None; }
-            if bytes[j] == b'"' {
-                let mut out = String::from_utf8_lossy(&[]).to_string();
-                out.clear();
-                j += 1;
-                let mut esc = false;
-                while j < bytes.len() {
-                    let c = bytes[j];
-                    if esc {
-                        match c {
-                            b'n' => out.push('\n'),
-                            b't' => out.push('\t'),
-                            b'r' => out.push('\r'),
-                            b'u' => {
-                                // \uXXXX: 4 hex digits follow
-                                if j + 4 < bytes.len() {
-                                    if let Ok(hex) = u32::from_str_radix(&json[j + 1..j + 5], 16) {
-                                        if let Some(ch) = char::from_u32(hex) { out.push(ch); }
-                                    }
-                                    j += 4;
-                                }
-                            }
-                            other => out.push(other as char),
-                        }
-                        esc = false;
-                    } else if c == b'\\' {
-                        esc = true;
-                    } else if c == b'"' {
-                        return Some(out);
-                    } else if c >= 0x80 {
-                        // UTF-8 multibyte: copy the full character
-                        let rest = &json[j..];
-                        let ch = rest.chars().next().unwrap_or('?');
-                        out.push(ch);
-                        j += ch.len_utf8();
-                        continue;
-                    } else {
-                        out.push(c as char);
-                    }
-                    j += 1;
-                }
-                return None;
-            }
-            let start = j;
-            while j < bytes.len() && bytes[j] != b',' && bytes[j] != b'}' && bytes[j] != b' ' && bytes[j] != b'\n' { j += 1; }
-            return Some(json[start..j].to_string());
-        }
-        if pos >= json.len() { return None; }
+fn parse_tun_cfg(json: &str) -> Result<TunCfg, String> {
+    let mut cfg: TunCfg = serde_json::from_str(json).map_err(|_| "invalid tunnel JSON")?;
+    if cfg.server.trim().is_empty() || cfg.password.is_empty() {
+        return Err("server and password are required".into());
     }
+    if cfg.sni.trim().is_empty() { cfg.sni = TunCfg::default().sni; }
+    if cfg.split.trim().is_empty() { cfg.split = "rule".into(); }
+    cfg.paths = cfg.paths.clamp(1, tsubasa_core::tunnel::MAX_PATHS);
+    cfg.mtu = cfg.mtu.clamp(576, 1500);
+    Ok(cfg)
 }
 
 #[derive(Clone)]
@@ -558,7 +522,7 @@ struct LaneCfg {
 #[derive(Clone)]
 struct HotCfg {
     server: String,
-    psk: [u8; 32],
+    password: String,
     sni: String,
     split: String,
     domestic: String,
@@ -655,10 +619,17 @@ fn flush_tun(fd: RawFd, pending: &mut VecDeque<Vec<u8>>) {
     }
 }
 
-/// Connect one tunnel for a hot switch, using the same UDP -> optional TLS
-/// relay -> standard-port scan ladder as the initial start. Kept free of the
-/// main loop's state so it can run on a worker thread.
-fn connect_for_hot(
+// Reserve all stable slots before touching the live tunnel.
+fn reserve_lanes(lanes: &[Tunnel], count: usize) -> Option<Vec<u8>> {
+    let ids: Vec<_> = (1..=u8::MAX)
+        .filter(|id| lanes.get(usize::from(*id) - 1).is_none_or(Tunnel::is_dead))
+        .take(count)
+        .collect();
+    (ids.len() == count).then_some(ids)
+}
+
+fn connect_primary(
+    stop: &AtomicBool,
     server: &str,
     psk: [u8; 32],
     sni: &str,
@@ -667,6 +638,8 @@ fn connect_for_hot(
     look: &str,
     transport: &str,
 ) -> Result<Tunnel, String> {
+    let cancelled = || stop.load(Ordering::Acquire);
+    if cancelled() { return Err("cancelled".into()); }
     let transport = transport.trim().to_ascii_lowercase();
     let look = look.trim().to_ascii_lowercase();
     let force_tls = transport == "tcp" || look == "tls";
@@ -677,20 +650,21 @@ fn connect_for_hot(
         let fs = bind_udp_for(fallback).map_err(|e| format!("TLS relay bind: {e}"))?;
         fs.connect(fallback)
             .map_err(|e| format!("TLS relay connect: {e}"))?;
-        return Tunnel::connect_look_paths(fs, psk, sni, Duration::from_secs(8), paths.max(1));
+        return Tunnel::connect_cancellable(fs, psk, sni, Duration::from_secs(8), paths.max(1), cancelled);
     }
     let mut target = server.to_string();
     let mut last_err = String::new();
     for attempt in 0..2 {
+        if cancelled() { return Err("cancelled".into()); }
         let sock = bind_udp_for(&target).map_err(|e| format!("bind: {e}"))?;
         sock.connect(&target)
             .map_err(|e| format!("connect: {e}"))?;
-        match Tunnel::connect_look_paths(
+        match Tunnel::connect_cancellable(
             sock,
             psk,
             sni,
             Duration::from_secs(if attempt == 0 { 6 } else { 8 }),
-            paths.max(1),
+            paths.max(1), cancelled,
         ) {
             Ok(t) => return Ok(t),
             Err(e) => {
@@ -699,18 +673,19 @@ fn connect_for_hot(
                     if transport != "udp" && !fallback.is_empty() {
                         if let Ok(fs) = bind_udp_for(fallback) {
                             if fs.connect(fallback).is_ok() {
-                                if let Ok(t) = Tunnel::connect_look_paths(
+                                if let Ok(t) = Tunnel::connect_cancellable(
                                     fs,
                                     psk,
                                     sni,
                                     Duration::from_secs(4),
-                                    paths.max(1),
+                                    paths.max(1), cancelled,
                                 ) {
                                     return Ok(t);
                                 }
                             }
                         }
                     }
+                    if cancelled() { return Err("cancelled".into()); }
                     if let Some(alt) = scan_adjacent_port(server, psk, sni) {
                         target = alt;
                     }
@@ -726,7 +701,8 @@ fn connect_for_hot(
 /// Run the tunnel loop for one native session. `cfg` carries every start
 /// parameter (parsed from the JSON `nativeStartJson` receives); the loop
 /// runs until `stop` is set or the TUN goes away.
-fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
+fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
+    let stop = &control.stop;
     use std::time::Instant as StdInstant;
     use tsubasa_core::names;
     use tsubasa_core::netstack::{NetStack, RouteCfg};
@@ -748,113 +724,11 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
     let look: &str = &cfg.look;
     let transport: &str = &cfg.transport;
 
-    reset_stats();
-    S_SWITCHING.store(false, Ordering::Relaxed);
-    if let Ok(mut g) = S_SWITCH_ERROR.lock() {
-        *g = None;
-    }
-    if let Ok(mut g) = HOT.lock() {
-        *g = None;
-    }
     let psk = tsubasa_core::crypto::derive_psk(password.as_bytes());
     let paths = paths.clamp(1, tsubasa_core::tunnel::MAX_PATHS);
-    // UDP 15300 is sometimes black-holed for a few seconds (carrier Wi-Fi /
-    // mobile handover, node restart, NAT dropping the first mapping). Try a
-    // fresh socket once before giving up; if the node is reachable through
-    // the local TCP/TLS relay, ride that instead of failing.
-    let transport = transport.trim().to_ascii_lowercase();
-    let look = look.trim().to_ascii_lowercase();
-    let force_tls = transport == "tcp" || look == "tls";
-    let mut tunnel = None;
-    let mut last_err = String::new();
-    if force_tls {
-        if fallback.is_empty() {
-            last_err = "TLS transport selected but the node relay is unavailable".to_string();
-        } else {
-            log(&format!("handshake: transport={transport} look={look}, using TLS relay {fallback}"));
-            match bind_udp_for(fallback) {
-                Ok(fs) if fs.connect(fallback).is_ok() => {
-                    match Tunnel::connect_look_paths(fs, psk, sni, Duration::from_secs(8), paths) {
-                        Ok(t) => {
-                            log("handshake: TLS transport succeeded");
-                            tunnel = Some(t);
-                        }
-                        Err(e) => {
-                            last_err = e.clone();
-                            log(&format!("handshake: TLS transport failed: {e}"));
-                        }
-                    }
-                }
-                Ok(_) => last_err = format!("TLS relay connect failed: {fallback}"),
-                Err(e) => last_err = format!("TLS relay bind: {e}"),
-            }
-        }
-    } else {
-        let mut target = server.to_string();
-        for attempt in 0..2 {
-            let sock = match bind_udp_for(&target) {
-                Ok(s) => s,
-                Err(e) => {
-                    last_err = format!("bind: {e}");
-                    break;
-                }
-            };
-            if let Err(e) = sock.connect(&target) {
-                last_err = format!("connect: {e}");
-                break;
-            }
-            let wait = if attempt == 0 { 6 } else { 8 };
-            match Tunnel::connect_look_paths(sock, psk, sni, Duration::from_secs(wait), paths) {
-                Ok(t) => {
-                    tunnel = Some(t);
-                    break;
-                }
-                Err(e) => {
-                    last_err = e.clone();
-                    log(&format!("handshake attempt {}: {e}", attempt + 1));
-                    if attempt == 0 && e.contains("no answer") {
-                        // A retry with a new UDP source port is cheap and often
-                        // recovers from a transient NAT / node handshake drop.
-                        // Auto mode may also try the TCP/TLS relay once.
-                        if transport != "udp" && !fallback.is_empty() {
-                            log(&format!("handshake: UDP no answer, trying TLS fallback {fallback}"));
-                            if let Ok(fs) = bind_udp_for(fallback) {
-                                if fs.connect(fallback).is_ok() {
-                                    match Tunnel::connect_look_paths(
-                                        fs,
-                                        psk,
-                                        sni,
-                                        Duration::from_secs(4),
-                                        paths,
-                                    ) {
-                                        Ok(t) => {
-                                            log("handshake: TLS fallback succeeded");
-                                            tunnel = Some(t);
-                                            break;
-                                        }
-                                        Err(fe) => {
-                                            log(&format!("handshake: TLS fallback failed: {fe}"));
-                                            last_err = fe;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        // If the node's port is filtered, try its other ports too.
-                        if let Some(alt) = scan_adjacent_port(server, psk, sni) {
-                            log(&format!("handshake: no answer on {target}, trying {alt}"));
-                            target = alt;
-                        }
-                        continue;
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    let mut tunnel = match tunnel {
-        Some(t) => t,
-        None => {
+    let mut tunnel = match connect_primary(stop, server, psk, sni, paths, fallback, look, transport) {
+        Ok(t) => t,
+        Err(last_err) => {
             log(&format!("handshake: {last_err}"));
             let hint = if last_err.contains("no answer") {
                 "（节点无应答：可能离线、端口被屏蔽，或仍是 310 之前版本；请确认节点在线后重试）"
@@ -869,6 +743,11 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
     let mut lane_tunnels: Vec<Tunnel> = Vec::new();
     let mut lane_map: std::collections::HashMap<String, u8> = std::collections::HashMap::new();
     for cfg in parse_lanes(lanes_text) {
+        if stop.load(Ordering::Acquire) { return; }
+        let Ok(idx) = u8::try_from(lane_tunnels.len() + 1) else {
+            set_err("too many lanes".into());
+            return;
+        };
         let lpsk = tsubasa_core::crypto::derive_psk(cfg.password.as_bytes());
         let sock = match bind_udp_for(&cfg.server) {
             Ok(s) => s,
@@ -881,9 +760,8 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
             log(&format!("lane {}: connect: {e}", cfg.name));
             continue;
         }
-        match Tunnel::connect_look_paths(sock, lpsk, &cfg.sni, Duration::from_secs(8), cfg.paths) {
+        match Tunnel::connect_cancellable(sock, lpsk, &cfg.sni, Duration::from_secs(8), cfg.paths, || stop.load(Ordering::Acquire)) {
             Ok(t) => {
-                let idx = (lane_tunnels.len() + 1) as u8;
                 log(&format!(
                     "lane {}: tunnel up: session {:08x} paths {}",
                     cfg.name, t.session.id(), t.path_count()
@@ -894,7 +772,9 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
             Err(e) => log(&format!("lane {}: handshake: {e}", cfg.name)),
         }
     }
+    if stop.load(Ordering::Acquire) { return; }
     S_SESSION.store(tunnel.session.id(), Ordering::Relaxed);
+    S_SESSION_START.store(now_unix(), Ordering::Relaxed);
     if let Ok(mut g) = S_LOOK.lock() { *g = Some(cfg.look.clone()); }
     S_FEC.store(cfg.fec, Ordering::Relaxed);
     S_UP.store(true, Ordering::Relaxed);
@@ -997,6 +877,9 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
     let mut fetch_job: Option<fetch::FetchDrive> = None;
     let mut tun_pending: VecDeque<Vec<u8>> = VecDeque::new();
     let mut lanes_now = lanes_text.to_string();
+    let mut primary_relay = fallback.to_owned();
+    let mut candidate = String::new();
+    let mut draining: VecDeque<(u8, String, StdInstant)> = VecDeque::new();
     let mut hot_rx: Option<std::sync::mpsc::Receiver<HotDone>> = None;
 
     let mut buf = [0u8; 4096];
@@ -1057,6 +940,11 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
             if idx == 0 || idx >= conns.len() {
                 continue;
             }
+            if let Some(pos) = draining.iter().position(|entry| entry.0 == old) {
+                if let Some((_, addr, _)) = draining.remove(pos) {
+                    control.release(addr);
+                }
+            }
             conns[idx] = make_conn(false);
             conns[idx].close();
             lane_tunnels[idx - 1] = Tunnel::dead();
@@ -1069,11 +957,19 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
                 lane_map.len()
             ));
         }
+        // Bound the number and age of retired primary sockets. Closing
+        // the Conn also aborts its last TCP flows on the next stack turn.
+        while draining.len() > 4 || draining.front().is_some_and(|e| e.2.elapsed() >= Duration::from_secs(120)) {
+            if let Some((id, addr, _)) = draining.pop_front() {
+                conns[usize::from(id)].close();
+                control.release(addr);
+            }
+        }
         // Pick up a switch requested by the Android service and start its
         // handshakes on a worker thread. The current tunnel keeps running
         // until the new primary (and any new lanes) are all up.
         if hot_rx.is_none() {
-            let pending = HOT.lock().ok().and_then(|mut g| g.take());
+            let pending = control.pending.lock().ok().and_then(|mut g| g.take());
             if let Some(mut cfg) = pending {
                 if cfg.lanes_text == lanes_now {
                     cfg.lanes.clear();
@@ -1088,13 +984,16 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
                 ));
                 let (tx, rx) = std::sync::mpsc::channel::<HotDone>();
                 hot_rx = Some(rx);
-                let work = cfg.clone();
+                candidate = cfg.fallback.clone();
+                let work = cfg;
+                let worker = control.clone();
                 let _ = std::thread::Builder::new()
                     .name("tsubasa-hot-switch".into())
                     .spawn(move || {
-                        let result = connect_for_hot(
+                        let result = connect_primary(
+                            &worker.stop,
                             &work.server,
-                            work.psk,
+                            tsubasa_core::crypto::derive_psk(work.password.as_bytes()),
                             &work.sni,
                             work.paths,
                             &work.fallback,
@@ -1104,6 +1003,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
                         .and_then(|primary| {
                             let mut lanes = Vec::new();
                             for lc in &work.lanes {
+                                if worker.stop.load(Ordering::Acquire) { return Err("cancelled".into()); }
                                 let lpsk = tsubasa_core::crypto::derive_psk(
                                     lc.password.as_bytes(),
                                 );
@@ -1111,12 +1011,13 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
                                     .map_err(|e| format!("lane {}: bind: {e}", lc.name))?;
                                 sock.connect(&lc.server)
                                     .map_err(|e| format!("lane {}: connect: {e}", lc.name))?;
-                                let t = Tunnel::connect_look_paths(
+                                let t = Tunnel::connect_cancellable(
                                     sock,
                                     lpsk,
                                     &lc.sni,
                                     Duration::from_secs(8),
                                     lc.paths,
+                                    || worker.stop.load(Ordering::Acquire),
                                 )
                                 .map_err(|e| format!("lane {}: {e}", lc.name))?;
                                 lanes.push((lc.name.clone(), t));
@@ -1131,42 +1032,51 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
             match rx.try_recv() {
                 Ok(done) => {
                     hot_rx = None;
-                    match done.result {
+                    match done.result.and_then(|up| {
+                        let slots = reserve_lanes(&lane_tunnels, 1 + up.lanes.len())
+                            .ok_or_else(|| "no free tunnel lane".to_string())?;
+                        Ok((up, slots))
+                    }) {
                         Err(e) => {
+                            control.release(std::mem::take(&mut candidate));
                             log(&format!("hot switch failed; keeping old tunnel: {e}"));
                             S_SWITCHING.store(false, Ordering::Relaxed);
                             if let Ok(mut g) = S_SWITCH_ERROR.lock() {
                                 *g = Some(format!("切换失败，当前连接保持：{e}"));
                             }
                         }
-                        Ok(up) => {
+                        Ok((up, slots)) => {
                             if let Some(f) = fetch_job.take() {
                                 f.job.deliver(
                                     "{\"ok\":false,\"error\":\"hot switch\"}".to_string(),
                                 );
                             }
                             let old_lane_count = lane_tunnels.len();
-                            // Recycle the old default Conn/Tunnel: mark the
-                            // retired slot first — flows bound to it still
-                            // finish, and once its flow count is 0 the loop
-                            // drops the Tunnel (socket) and Conn. Before
-                            // this plan nothing was ever dropped: every hot
-                            // switch appended to lane_tunnels/conns/tokens
-                            // and the old socket + keepalive traffic lived
-                            // for the rest of the process (and lane ids, as
-                            // u8, eventually collided).
+                            let old_idx = slots[0];
+                            let lanes_changed = done.cfg.lanes_text != lanes_now;
+                            if lanes_changed {
+                                for i in 1..=old_lane_count {
+                                    if !lane_tunnels[i - 1].is_dead() {
+                                        net.retire_lane(u8::try_from(i).expect("bounded lane table"));
+                                    }
+                                }
+                            }
+                            let size = usize::from(*slots.last().unwrap()) + 1;
+                            if size > conns.len() {
+                                conns.resize_with(size, || make_conn(false));
+                                tokens.resize(size, 0);
+                                lane_tunnels.resize_with(size - 1, Tunnel::dead);
+                            }
+                            net.set_lanes(conns.len());
                             net.retire_lane(0);
-                            let old_idx = conns.len() as u8;
-                            let old_token = tokens[0];
-                            let old_conn = std::mem::replace(
-                                &mut conns[0],
-                                make_conn(done.cfg.fec),
-                            );
-                            let old_tunnel = std::mem::replace(&mut tunnel, up.primary);
                             net.remap_lane(0, old_idx);
-                            conns.push(old_conn);
-                            lane_tunnels.push(old_tunnel);
-                            tokens.push(old_token);
+                            let idx = usize::from(old_idx);
+                            conns.swap(0, idx);
+                            conns[0] = make_conn(done.cfg.fec);
+                            tokens[idx] = tokens[0];
+                            lane_tunnels[idx - 1] = std::mem::replace(&mut tunnel, up.primary);
+                            let old_relay = std::mem::replace(&mut primary_relay, std::mem::take(&mut candidate));
+                            draining.push_back((old_idx, old_relay, StdInstant::now()));
 
                             let fresh_token = {
                                 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1179,30 +1089,17 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
                             token = fresh_token;
                             tokens[0] = fresh_token;
 
-                            let lanes_changed = done.cfg.lanes_text != lanes_now;
-                            let mut fresh_map = std::collections::HashMap::new();
                             if lanes_changed {
-                                // every old lane (1..=old_lane_count) is retired too
-                                for li in 0..old_lane_count {
-                                    net.retire_lane((li + 1) as u8);
+                                lane_map.clear();
+                                for ((name, t), id) in up.lanes.into_iter().zip(slots.into_iter().skip(1)) {
+                                    let idx = usize::from(id);
+                                    lane_map.insert(name.to_ascii_lowercase(), id);
+                                    lane_tunnels[idx - 1] = t;
+                                    conns[idx] = make_conn(done.cfg.fec);
+                                    tokens[idx] = fresh_token.wrapping_add(u32::from(id) + 0x100);
                                 }
-                                for (name, t) in up.lanes {
-                                    let idx = conns.len() as u8;
-                                    log(&format!(
-                                        "lane {}: hot tunnel up: session {:08x} paths {}",
-                                        name,
-                                        t.session.id(),
-                                        t.path_count()
-                                    ));
-                                    fresh_map.insert(name.to_ascii_lowercase(), idx);
-                                    lane_tunnels.push(t);
-                                    conns.push(make_conn(done.cfg.fec));
-                                    tokens.push(
-                                        fresh_token.wrapping_add((idx as u32) + 0x100),
-                                    );
-                                }
-                                lane_map = fresh_map;
                             }
+                            net.set_ip_rules(Default::default());
                             let rules_all = collect_rules(&done.cfg.rules_text);
                             let fresh_rules = RuleSet::parse_with_lanes(&rules_all, &lane_map);
                             net.set_rules(fresh_rules.clone());
@@ -1214,6 +1111,10 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
                             });
                             lanes_now = done.cfg.lanes_text;
                             S_SESSION.store(tunnel.session.id(), Ordering::Relaxed);
+                            S_SESSION_START.store(now_unix(), Ordering::Relaxed);
+                            S_SESSION_AGE_S.store(0, Ordering::Relaxed);
+                            S_FEC.store(done.cfg.fec, Ordering::Relaxed);
+                            if let Ok(mut g) = S_LOOK.lock() { *g = Some(done.cfg.look); }
                             S_UP.store(true, Ordering::Relaxed);
                             S_SWITCHING.store(false, Ordering::Relaxed);
                             if let Ok(mut g) = S_SWITCH_ERROR.lock() {
@@ -1238,6 +1139,8 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     hot_rx = None;
+                    control.release(std::mem::take(&mut candidate));
+                    *S_SWITCH_ERROR.lock().unwrap() = Some("切换线程退出".into());
                     S_SWITCHING.store(false, Ordering::Relaxed);
                 }
             }
@@ -1317,6 +1220,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
             lane_fd_ranges.push((start, fds.len()));
         }
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait_ms) };
+        if stop.load(Ordering::Acquire) { break; }
         if rc < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
@@ -1630,6 +1534,10 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
         }
         {
             let st = conns[0].stats();
+            let age = if S_SESSION.load(Ordering::Relaxed) == 0 { 0 } else {
+                now_unix().saturating_sub(S_SESSION_START.load(Ordering::Relaxed))
+            };
+            S_SESSION_AGE_S.store(age, Ordering::Relaxed);
             S_RTT_US.store(st.srtt.as_micros() as u64, Ordering::Relaxed);
             S_MIN_RTT_US.store(st.min_rtt.as_micros() as u64, Ordering::Relaxed);
             let loss = if st.loss.is_finite() && st.loss > 0.0 { st.loss } else { 0.0 };
@@ -1641,6 +1549,12 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
             S_REBUILT.store(st.rebuilt, Ordering::Relaxed);
             S_REPAIRED.store(st.repaired, Ordering::Relaxed);
             S_REPAIRS.store(st.repairs, Ordering::Relaxed);
+            S_REPAIRS_LATE.store(st.repairs_late, Ordering::Relaxed);
+            S_REPAIRS_OVER.store(st.repairs_over, Ordering::Relaxed);
+            S_STRIPES.store(st.stripes, Ordering::Relaxed);
+            S_STRIPE_PKTS.store(st.stripe_packets, Ordering::Relaxed);
+            S_RTT_P50_US.store(st.rtt_p50_us, Ordering::Relaxed);
+            S_RTT_P95_US.store(st.rtt_p95_us, Ordering::Relaxed);
             let bw = if st.bandwidth.is_finite() && st.bandwidth > 0.0 { st.bandwidth } else { 0.0 };
             S_BW.store(bw as u64, Ordering::Relaxed);
             let m = match st.mode { "drain" => 1, "probeBW" => 2, "probeRTT" => 3, _ => 0 };
@@ -1663,6 +1577,9 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
             match tunnel.poll_reconnect() {
                 None => {}
                 Some(Ok(())) => {
+                    S_SESSION.store(tunnel.session.id(), Ordering::Relaxed);
+                    S_SESSION_START.store(now_unix(), Ordering::Relaxed);
+                    S_SESSION_AGE_S.store(0, Ordering::Relaxed);
                     log("session reconnected (background)");
                     S_RECONNECTS.fetch_add(1, Ordering::Relaxed);
                     for c in conns.iter_mut() { c.ping(); }
@@ -1683,11 +1600,11 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
 /// Queue a hot switch: fills the same `HotCfg` the loop polls and sets the
 /// switching flags. Both the JSON and the positional JNI entry points call
 /// this so behaviour is identical.
-fn queue_hot(cfg: TunCfg) {
+fn queue_hot(control: &Control, cfg: TunCfg) {
     let lanes_text = cfg.lanes_text.clone();
     let hot = HotCfg {
         server: cfg.server,
-        psk: tsubasa_core::crypto::derive_psk(cfg.password.as_bytes()),
+        password: cfg.password,
         sni: cfg.sni,
         split: cfg.split,
         domestic: cfg.domestic,
@@ -1700,8 +1617,9 @@ fn queue_hot(cfg: TunCfg) {
         transport: cfg.transport,
         fec: cfg.fec,
     };
-    if let Ok(mut g) = HOT.lock() {
-        *g = Some(hot);
+    let mut pending = control.pending.lock().unwrap();
+    if let Some(superseded) = pending.replace(hot) {
+        control.release(superseded.fallback);
     }
     S_SWITCHING.store(true, Ordering::Relaxed);
     if let Ok(mut g) = S_SWITCH_ERROR.lock() {
@@ -1715,6 +1633,39 @@ mod jni_api {
     use jni::objects::{JClass, JString};
     use jni::sys::{jboolean, jint, jlong, jstring};
     use jni::JNIEnv;
+
+    fn start(fd: jint, cfg: TunCfg) -> jlong {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        if cfg.server.trim().is_empty() || cfg.password.is_empty() { return 0; }
+        // Duplicate synchronously. Kotlin may close/reuse its fd immediately
+        // after nativeStop, while the worker is still leaving poll().
+        let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 { return 0; }
+        let tun = unsafe { OwnedFd::from_raw_fd(dup) };
+        let control = Arc::new(Control::default());
+        let worker = control.clone();
+        let Ok(join) = std::thread::Builder::new().name("tun-engine".into()).spawn(move || {
+            let _guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+            if worker.stop.load(Ordering::Acquire) { return; }
+            reset_stats();
+            run_tun(tun.as_raw_fd(), &cfg, worker.clone());
+            if worker.stop.load(Ordering::Acquire) { reset_stats(); }
+        }) else { return 0 };
+        Box::into_raw(Box::new(Session { control, join: Some(join) })) as jlong
+    }
+
+    // The service calls this and nativeStop on the same Android main looper.
+    #[no_mangle]
+    pub extern "system" fn Java_dev_yamabiko_rust_RustTunnel_nativeReleasedRelays(
+        env: JNIEnv, _class: JClass, handle: jlong,
+    ) -> jstring {
+        if handle == 0 { return std::ptr::null_mut(); }
+        let session = unsafe { &*(handle as *const Session) };
+        let mut released = session.control.released.lock().unwrap();
+        let Ok(value) = env.new_string(released.join("\n")) else { return std::ptr::null_mut() };
+        released.clear();
+        value.into_raw()
+    }
 
     /// Check one host against the rule set (manual rules + downloaded pack):
     /// returns {"verdict":"direct|proxy|block"} or {"verdict":""} when no
@@ -1829,17 +1780,8 @@ mod jni_api {
         cfg_json: JString,
     ) -> jlong {
         let json: String = env.get_string(&cfg_json).map(|s| s.into()).unwrap_or_default();
-        let cfg = parse_tun_cfg(&json);
-        let stop = Arc::new(AtomicBool::new(false));
-        let st = stop.clone();
-        let join = std::thread::spawn(move || {
-            run_tun(fd, &cfg, st);
-        });
-        let h = Box::new(Session {
-            stop,
-            join: Some(join),
-        });
-        Box::into_raw(h) as jlong
+        let Ok(cfg) = parse_tun_cfg(&json) else { return 0 };
+        start(fd, cfg)
     }
 
     /// Start from the legacy positional argument list (the 15-argument
@@ -1886,13 +1828,7 @@ mod jni_api {
         cfg.fec = fec != 0;
         cfg.look = get(&mut env, look);
         cfg.transport = get(&mut env, transport);
-        let stop = Arc::new(AtomicBool::new(false));
-        let st = stop.clone();
-        let join = std::thread::spawn(move || {
-            run_tun(fd, &cfg, st);
-        });
-        let h = Box::new(Session { stop, join: Some(join) });
-        Box::into_raw(h) as jlong
+        start(fd, cfg)
     }
 
     /// Queue a switch on the live tunnel loop. Returns false when there is no
@@ -1909,11 +1845,13 @@ mod jni_api {
             return 0;
         }
         let json: String = env.get_string(&cfg_json).map(|s| s.into()).unwrap_or_default();
-        let cfg = parse_tun_cfg(&json);
+        let Ok(cfg) = parse_tun_cfg(&json) else { return 0 };
         if cfg.server.is_empty() || cfg.password.is_empty() {
             return 0;
         }
-        queue_hot(cfg);
+        let session = unsafe { &*(handle as *const Session) };
+        if session.join.as_ref().is_none_or(JoinHandle::is_finished) { return 0; }
+        queue_hot(&session.control, cfg);
         1
     }
 
@@ -1962,7 +1900,9 @@ mod jni_api {
         if cfg.server.is_empty() || cfg.password.is_empty() {
             return 0;
         }
-        queue_hot(cfg);
+        let session = unsafe { &*(handle as *const Session) };
+        if session.join.as_ref().is_none_or(JoinHandle::is_finished) { return 0; }
+        queue_hot(&session.control, cfg);
         1
     }
 
@@ -2188,18 +2128,31 @@ mod jni_api {
         if handle == 0 {
             return;
         }
-        let mut h = unsafe { Box::from_raw(handle as *mut Session) };
-        h.stop.store(true, Ordering::SeqCst);
-        if let Some(j) = h.join.take() {
-            let _ = j.join();
-        }
-        reset_stats();
+        drop(unsafe { Box::from_raw(handle as *mut Session) });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_requires_credentials_and_valid_unicode() {
+        for invalid in [r#"{}"#, r#"{"server":"x"}"#, r#"{"server":"x","password":"\u1你界"}"#,
+            r#"{"server":"x","password":"x"}junk"#, r#"{"server":"x","password":false}"#] {
+            assert!(parse_tun_cfg(invalid).is_err());
+        }
+        let cfg = parse_tun_cfg(r#"{"server":"x","password":"密\ud83d\ude00","rules":"行","fec":false}"#).unwrap();
+        assert_eq!(cfg.password, "密😀");
+        assert_eq!(cfg.rules_text, "行");
+        assert!(!cfg.fec);
+    }
+
+    #[test]
+    fn reserve_reuses_holes_and_rejects_overflow() {
+        assert_eq!(reserve_lanes(&[Tunnel::dead()], 2), Some(vec![1, 2]));
+        assert_eq!(reserve_lanes(&[], 256), None);
+    }
 
     #[test]
     fn tun_addr_splits_v4_and_v6() {

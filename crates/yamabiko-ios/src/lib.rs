@@ -460,18 +460,16 @@ fn run_engine(server: String, password: String, sni: String, rules_text: String,
             t.idle_tick(Duration::from_millis(0));
         }
         if tunnel.needs_reconnect() && !tunnel.reconnecting() {
-            let quiet = tunnel.quiet_for();
-            let _ = quiet;
             match tunnel.reconnect_split() {
                 Ok(()) => log("reconnect: background handshake started"),
                 Err(e) => log(&format!("reconnect: {e}")),
             }
         }
         if tunnel.reconnecting() {
+            let quiet = tunnel.quiet_for();
             if let Some(r) = tunnel.poll_reconnect() {
                 match r {
                     Ok(()) => {
-                        let quiet = tunnel.quiet_for();
                         log("session reconnected (background)");
                         if quiet > Duration::from_secs(120) {
                             net = new_net();
@@ -552,7 +550,8 @@ pub extern "C" fn ym_start_ex(server: *const c_char, password: *const c_char, sn
     // stop/join/reset/spawn sequence: two quick stop+start calls (Swift's
     // queue racing with the extension) could otherwise both join and both
     // spawn, with the newer engine clearing the stop flag the older one set.
-    let guard = START_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
+    let _guard = START_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+    STOP.store(true, Ordering::SeqCst);
     let slot = ENGINE.get_or_init(|| Mutex::new(None));
     let old = slot.lock().ok().and_then(|mut g| g.take());
     if let Some(h) = old { let _ = h.join(); }
@@ -777,7 +776,10 @@ pub extern "C" fn ym_running() -> i32 {
 }
 
 #[no_mangle]
-pub extern "C" fn ym_stop() { STOP.store(true, Ordering::SeqCst); }
+pub extern "C" fn ym_stop() {
+    let _guard = START_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+    STOP.store(true, Ordering::SeqCst);
+}
 
 #[no_mangle]
 pub extern "C" fn ym_version() -> *const c_char { b"0.20.14-ios\0".as_ptr() as *const c_char }

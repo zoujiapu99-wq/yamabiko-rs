@@ -1,7 +1,7 @@
 // Yamabiko Rust — the 诊断日志 (diagnostics log) page: the core's ring of
 // recent log lines, refreshed from the Rust side on demand.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'app_state.dart';
 import 'glass.dart';

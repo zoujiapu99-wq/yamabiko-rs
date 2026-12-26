@@ -4,7 +4,7 @@
 // the glass-or-flat material) can be moved here and the whole app follows
 // at once. The values are kept in SharedPreferences by Design.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'design.dart';
 import 'glass.dart';

@@ -4,7 +4,7 @@
 
 import 'dart:io' show Platform;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'app_state.dart';
 import 'backup.dart';
@@ -96,26 +96,70 @@ class _SettingsPageState extends State<SettingsPage> {
     try {
       final source = await ConfigBackup.pickBackup();
       if (!mounted || source == null) return;
-      final confirmed = await showDialog<bool>(
+      // Preview: counts + dangling references + version, then let the user
+      // pick full restore (replace everything) or merge (keep current,
+      // append what the backup has and is missing).
+      BackupPreview preview;
+      try {
+        preview = ConfigBackup.previewJson(source);
+      } catch (e) {
+        if (mounted) _toast('$e');
+        return;
+      }
+      final mode = await showDialog<String>(
         context: context,
         builder: (ctx) => AlertDialog(
-          title: const Text('从备份恢复？'),
-          content: const Text('当前全部配置将被备份内容替换。恢复失败时会自动还原当前配置。'),
+          title: const Text('恢复备份'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('包含：${preview.summary()}'),
+              const SizedBox(height: 4),
+              Text(
+                '版本 ${preview.version} · 创建于 ${preview.createdAt} · '
+                '应用 ${preview.appVersion}',
+                style: TextStyle(fontSize: 12, color: YamabikoColors.muted(ctx)),
+              ),
+              for (final d in preview.dangling)
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    d,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: YamabikoColors.orange,
+                    ),
+                  ),
+                ),
+              const SizedBox(height: 8),
+              const Text(
+                '完整恢复：当前全部配置被替换（失败自动还原）。\n'
+                '合并恢复：保留现有节点/规则/订阅，把备份里缺的补进来。',
+                style: TextStyle(fontSize: 12, height: 1.4),
+              ),
+            ],
+          ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
+              onPressed: () => Navigator.pop(ctx, 'cancel'),
               child: const Text('取消'),
             ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'merge'),
+              child: const Text('合并恢复'),
+            ),
             FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('恢复'),
+              onPressed: () => Navigator.pop(ctx, 'full'),
+              child: const Text('完整恢复'),
             ),
           ],
         ),
       );
-      if (confirmed != true || !mounted) return;
-      await ConfigBackup.restoreJson(source);
-      if (mounted) _toast('配置恢复成功');
+      if (!mounted || mode == null || mode == 'cancel') return;
+      final merge = mode == 'merge';
+      await ConfigBackup.restoreJson(source, merge: merge);
+      if (mounted) _toast(merge ? '合并恢复成功' : '配置恢复成功');
     } catch (error) {
       if (mounted) _toast('恢复失败：$error');
     } finally {

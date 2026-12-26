@@ -18,8 +18,8 @@
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -67,12 +67,29 @@ pub struct Direct {
     /// the writer's queue is full, so the netstack retries next round.
     pub to_net: Option<SyncSender<Vec<u8>>>,
     /// The socket's bytes → the app.
+    pub(crate) remainder: Vec<u8>,
     pub from_net: Receiver<Vec<u8>>,
     /// Shutdown handle on the dialed socket, for cancel from the loop thread.
     shutdown: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Direct {
+    /// Return bytes consumed and whether the reader reached EOF.
+    pub(crate) fn drain_into(&mut self, out: &mut Vec<u8>, limit: usize) -> (usize, bool) {
+        let start = out.len();
+        while out.len() - start < limit {
+            if self.remainder.is_empty() {
+                match self.from_net.try_recv() {
+                    Ok(b) => self.remainder = b,
+                    Err(e) => return (out.len() - start, e == std::sync::mpsc::TryRecvError::Disconnected),
+                }
+            }
+            let n = (limit - (out.len() - start)).min(self.remainder.len());
+            out.extend(self.remainder.drain(..n));
+        }
+        (out.len() - start, false)
+    }
+
     /// Abort the flow: the reader returns at once and the writer stops, even
     /// when the far end is silent (the old behaviour waited for the far end's
     /// FIN before the slot came back).
@@ -101,12 +118,13 @@ fn resolve(target: &str) -> Option<SocketAddr> {
 /// sides at once: the app sees its stream end.
 pub fn dial(target: &str) -> Direct {
     let (to_net, from_app) = sync_channel::<Vec<u8>>(WRITE_QUEUE_CHUNKS);
-    let (to_app, from_net) = channel::<Vec<u8>>();
+    let (to_app, from_net) = sync_channel::<Vec<u8>>(8);
     let Some(slot) = Slot::acquire() else {
         drop(to_net);
         drop(to_app);
         return Direct {
             to_net: None,
+            remainder: Vec::new(),
             from_net,
             shutdown: Arc::new(|| {}),
         };
@@ -114,8 +132,11 @@ pub fn dial(target: &str) -> Direct {
     let t = target.to_string();
     // The socket clone that close() shuts down. Filled in by the dial thread.
     let owned: Arc<std::sync::Mutex<Option<TcpStream>>> = Arc::new(std::sync::Mutex::new(None));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel = cancelled.clone();
     let owned_close = owned.clone();
     let shutdown: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        cancel.store(true, Ordering::Release);
         if let Ok(g) = owned_close.lock() {
             if let Some(s) = g.as_ref() {
                 let _ = s.shutdown(Shutdown::Both);
@@ -126,18 +147,24 @@ pub fn dial(target: &str) -> Direct {
         .name("tsubasa-direct".into())
         .spawn(move || {
             let _slot = slot;
+            if cancelled.load(Ordering::Acquire) { return; }
             let Some(addr) = resolve(&t) else {
                 return;
             };
+            if cancelled.load(Ordering::Acquire) { return; }
             let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(8)) else {
                 return;
             };
+            if cancelled.load(Ordering::Acquire) { return; }
             let _ = stream.set_nodelay(true);
             let Ok(mut w) = stream.try_clone() else {
                 return;
             };
-            if let Ok(mut g) = owned.lock() {
-                *g = stream.try_clone().ok();
+            {
+                let Ok(mut g) = owned.lock() else { return };
+                if cancelled.load(Ordering::Acquire) { return; }
+                let Ok(handle) = stream.try_clone() else { return };
+                *g = Some(handle);
             }
             let mut r = stream;
             let writer = std::thread::Builder::new()
@@ -152,12 +179,20 @@ pub fn dial(target: &str) -> Direct {
                 })
                 .ok();
             let mut buf = [0u8; 16 * 1024];
-            loop {
+            'read: while !cancelled.load(Ordering::Acquire) {
                 match r.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if to_app.send(buf[..n].to_vec()).is_err() {
-                            break;
+                        let mut chunk = buf[..n].to_vec();
+                        while !cancelled.load(Ordering::Acquire) {
+                            match to_app.try_send(chunk) {
+                                Ok(()) => break,
+                                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break 'read,
+                                Err(std::sync::mpsc::TrySendError::Full(b)) => {
+                                    chunk = b;
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                            }
                         }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -173,6 +208,7 @@ pub fn dial(target: &str) -> Direct {
         });
     Direct {
         to_net: Some(to_net),
+        remainder: Vec::new(),
         from_net,
         shutdown,
     }
@@ -197,7 +233,13 @@ mod tests {
         });
         let mut d = dial(&addr.to_string());
         d.to_net.as_ref().unwrap().send(b"ping".to_vec()).unwrap();
-        let got = d.from_net.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut got = Vec::new();
+        let start = std::time::Instant::now();
+        while got.len() < 4 {
+            assert!(d.drain_into(&mut got, 1).0 <= 1);
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
         assert_eq!(&got, b"ping");
         d.to_net = None;
         srv.join().unwrap();
@@ -209,7 +251,7 @@ mod tests {
         // its slot/thread until the peer closed. close() must end the reader.
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
-        let before = active();
+
         let srv = std::thread::spawn(move || {
             let (s, _) = l.accept().unwrap();
             std::thread::sleep(Duration::from_secs(10));
@@ -219,10 +261,10 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         let t0 = std::time::Instant::now();
         d.close();
-        while active() > before && t0.elapsed() < Duration::from_secs(3) {
+        while d.from_net.try_recv() != Err(std::sync::mpsc::TryRecvError::Disconnected) && t0.elapsed() < Duration::from_secs(3) {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(active(), before, "close() did not release the direct slot");
+        assert!(t0.elapsed() < Duration::from_secs(3));
         // the server thread is still sleeping; don't wait for it
         drop(srv);
     }

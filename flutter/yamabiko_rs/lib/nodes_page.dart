@@ -2,7 +2,7 @@
 // saved-node list with latency chips, swipe to delete, and the add menu
 // (import tsubasa:// link / subscription / manual).
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import 'app_state.dart';

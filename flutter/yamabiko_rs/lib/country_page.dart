@@ -4,7 +4,7 @@
 // codes and counts the core embeds), plus 不设. Picking one writes the app
 // state; when connected the tunnel reconnects with the new home country.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'app_state.dart';
 import 'geo.dart';

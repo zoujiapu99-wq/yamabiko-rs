@@ -56,7 +56,9 @@ object RustTunnel {
 
     external fun nativeProbeName(host: String): String?
 
-    /** Stop the loop and join its thread. */
+    external fun nativeReleasedRelays(handle: Long): String?
+
+    /** Signal stop. Rust joins the worker in the background. */
     external fun nativeStop(handle: Long)
 
     /** The core's counters as one JSON object (see stats_json in Rust). */

@@ -13,7 +13,6 @@ object RustTunnel {
     /** Hot switch from a JSON config object (same fields, no fd/mtu/tunAddr). */
     external fun nativeHotSwitch(handle: Long, cfgJson: String): Boolean
 
-    external fun nativeStartArgs(fd: Int, server: String, password: String, sni: String): Long
 
     /** Start with a minimal config: defaults for everything else. */
     fun startSimple(fd: Int, server: String, password: String, sni: String): Long {
@@ -25,6 +24,6 @@ object RustTunnel {
         return nativeStart(fd, json)
     }
 
-    /** Stop the loop and join its thread. */
+    /** Signal stop. Rust joins the worker in the background. */
     external fun nativeStop(handle: Long)
 }

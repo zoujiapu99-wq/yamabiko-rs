@@ -18,14 +18,23 @@ class YamabikoRustVpnService : VpnService() {
     private var handle: Long = 0
     private var ownerGen: Int = 0
     private val ownerNames = HashMap<Int, String>()
-    private var relay: LocalTlsRelay? = null
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    private val relays = mutableMapOf<String, LocalTlsRelay>()
+    private val reap = object : Runnable {
+        override fun run() {
+            if (handle == 0L) return
+            RustTunnel.nativeReleasedRelays(handle)?.lineSequence()?.forEach {
+                relays.remove(it)?.close()
+            }
+            if (relays.size > 1) main.postDelayed(this, 500)
+        }
+    }
     /** What the live TUN was built with. MTU / address are VpnService.Builder
      *  parameters: a hot switch that changes them has to rebuild the system
      *  VPN interface (re-establish), not just reconnect the tunnel. */
     private var curMtu: Int = 1380
     private var curTunAddr: String = ""
-    private var lastStart: Intent? = null
-    private val retiredRelays = ArrayList<LocalTlsRelay>()
+    private enum class Rebuild { UNCHANGED, STARTED, FAILED }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
@@ -37,6 +46,7 @@ class YamabikoRustVpnService : VpnService() {
             return switchTunnel(intent)
         }
         if (handle != 0L) return START_STICKY
+        switchError = null
         val server = intent?.getStringExtra("server") ?: ""
         val password = intent?.getStringExtra("password") ?: ""
         val sni = intent?.getStringExtra("sni") ?: "www.cloudflare.com"
@@ -154,21 +164,12 @@ class YamabikoRustVpnService : VpnService() {
     /** Rebuild the VpnService interface with new MTU/address, then restart
      *  the core on the new fd. This is the only way to change MTU or TUN
      *  addresses: the system VPN interface is immutable after establish().
-     *  Returns true when the interface was rebuilt and the core restarted. */
-    private fun rebuildInterface(intent: Intent): Boolean {
+     */
+    private fun rebuildInterface(intent: Intent): Rebuild {
         val mtu = (intent.getIntExtra("mtu", 1380)).coerceIn(576, 1500)
         val tunAddr = (intent.getStringExtra("tunAddr") ?: "").trim()
-        if (mtu == curMtu && tunAddr == curTunAddr) return false
+        if (mtu == curMtu && tunAddr == curTunAddr) return Rebuild.UNCHANGED
         Log.i(TAG, "tun params changed mtu $curMtu->$mtu addr '$curTunAddr'->'$tunAddr', rebuilding interface")
-        // tear the core down first: it owns the old fd
-        if (handle != 0L) {
-            RustTunnel.nativeStop(handle)
-            handle = 0L
-        }
-        try { tun?.close() } catch (_: Exception) {}
-        tun = null
-        relay?.close()
-        relay = null
         val server = intent.getStringExtra("server") ?: ""
         val password = intent.getStringExtra("password") ?: ""
         val sni = intent.getStringExtra("sni") ?: "www.cloudflare.com"
@@ -182,7 +183,6 @@ class YamabikoRustVpnService : VpnService() {
         val fec = intent.getBooleanExtra("fec", true)
         val look = intent.getStringExtra("look") ?: "quic"
         val transport = intent.getStringExtra("transport") ?: "auto"
-        if (server.isEmpty() || password.isEmpty()) return false
         val builder = Builder()
             .setSession("Marmot Rust")
             .setMtu(mtu)
@@ -221,8 +221,14 @@ class YamabikoRustVpnService : VpnService() {
         val pfd = try { builder.establish() } catch (e: Exception) { Log.e(TAG, "establish: $e"); null }
         if (pfd == null) {
             Log.e(TAG, "rebuildInterface: establish null")
-            return false
+            switchError = "VPN 接口建立失败，当前连接保持"
+            return Rebuild.FAILED
         }
+        // Android switches routing only after establish succeeds.
+        RustTunnel.nativeStop(handle)
+        handle = 0L
+        try { tun?.close() } catch (_: Exception) {}
+        closeRelays()
         tun = pfd
         curMtu = mtu
         curTunAddr = tunAddr
@@ -233,13 +239,15 @@ class YamabikoRustVpnService : VpnService() {
         )
         if (handle == 0L) {
             stopTunnel()
-            return false
+            switchError = "新 VPN 核心启动失败，连接已断开"
+            stopSelf()
+            return Rebuild.FAILED
         }
         isUp = true
         startOwnerLoop()
         VpnTileService.refresh(this)
         Log.i(TAG, "interface rebuilt mtu=$mtu handle=$handle")
-        return true
+        return Rebuild.STARTED
     }
 
     /** Reconnect the core on the same TUN while the VpnService (and the
@@ -252,12 +260,10 @@ class YamabikoRustVpnService : VpnService() {
         val password = intent.getStringExtra("password") ?: ""
         val sni = intent.getStringExtra("sni") ?: "www.cloudflare.com"
         val split = intent.getStringExtra("split") ?: "rule"
-        val tunAddr = intent.getStringExtra("tunAddr") ?: ""
         val domestic = intent.getStringExtra("domestic") ?: "cn"
         val paths = intent.getIntExtra("paths", 1)
         val rules = intent.getStringExtra("rules") ?: ""
         val lanes = intent.getStringExtra("lanes") ?: ""
-        val mtu = (intent.getIntExtra("mtu", 1380)).coerceIn(576, 1500)
         val fec = intent.getBooleanExtra("fec", true)
         val look = intent.getStringExtra("look") ?: "quic"
         val transport = intent.getStringExtra("transport") ?: "auto"
@@ -265,40 +271,31 @@ class YamabikoRustVpnService : VpnService() {
         // MTU and TUN address are VpnService.Builder parameters: hot-switching
         // the tunnel alone cannot change them (the UI showed B while running
         // A's MTU). Rebuild the interface when either differs.
-        if (rebuildInterface(intent)) return START_STICKY
+        switchError = null
+        when (rebuildInterface(intent)) {
+            Rebuild.STARTED -> return START_STICKY
+            Rebuild.FAILED -> return if (isUp) START_STICKY else START_NOT_STICKY
+            Rebuild.UNCHANGED -> Unit
+        }
         val pfd = tun ?: return START_NOT_STICKY
         if (handle == 0L) return START_NOT_STICKY
         Log.i(TAG, "switching tunnel on fd=${pfd.fd} server=$server")
-        val fallback = startRelay(server, keepOld = true)
+        val fallback = startRelay(server)
         val accepted = RustTunnel.hotSwitchJson(
             handle, server, password, sni, split, domestic, paths, rules, fallback, lanes,
             fec, look, transport
         )
         if (accepted) {
+            main.removeCallbacks(reap)
+            main.postDelayed(reap, 250)
             isUp = true
             startOwnerLoop()
             VpnTileService.refresh(this)
             Log.i(TAG, "tunnel hot-switch queued handle=$handle")
             return START_STICKY
         }
-        RustTunnel.nativeStop(handle)
-        handle = 0L
-        isUp = false
-        relay?.close()
-        val fallback2 = startRelay(server)
-        handle = RustTunnel.startJson(
-            pfd.fd, server, password, sni, split, tunAddr.trim(), domestic, paths, rules, fallback2, lanes,
-            mtu, fec, look, transport
-        )
-        if (handle == 0L) {
-            stopTunnel()
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        isUp = true
-        startOwnerLoop()
-        VpnTileService.refresh(this)
-        Log.i(TAG, "tunnel switched handle=$handle")
+        relays.remove(fallback)?.close()
+        switchError = "核心拒绝切换请求"
         return START_STICKY
     }
 
@@ -372,32 +369,23 @@ class YamabikoRustVpnService : VpnService() {
 
     /** Start the TCP/TLS fallback relay. A bind/constructor failure must not
      *  take the VPN service down: the direct UDP path still works. */
-    private fun startRelay(server: String, keepOld: Boolean = false): String {
-        if (!keepOld) {
-            relay?.close()
-            relay = null
-        } else {
-            relay?.let { retiredRelays.add(it) }
-        }
+    private fun startRelay(server: String): String {
         return try {
             val r = LocalTlsRelay(hostPort(server).first, 8443)
+            val addr = "127.0.0.1:${r.localPort}"
             r.start()
-            relay = r
-            "127.0.0.1:${r.localPort}"
+            relays[addr] = r
+            addr
         } catch (e: Throwable) {
             Log.e(TAG, "tls relay start failed: ${e.message}")
             ""
         }
     }
 
-    private fun closeRetiredRelays() {
-        for (r in retiredRelays) {
-            try {
-                r.close()
-            } catch (_: Throwable) {
-            }
-        }
-        retiredRelays.clear()
+    private fun closeRelays() {
+        main.removeCallbacks(reap)
+        relays.values.forEach { it.close() }
+        relays.clear()
     }
 
     private fun hostPort(s: String): Pair<String, Int> {
@@ -430,9 +418,7 @@ class YamabikoRustVpnService : VpnService() {
         isUp = false
         ownerGen++
         ownerNames.clear()
-        relay?.close()
-        relay = null
-        closeRetiredRelays()
+        closeRelays()
         VpnTileService.refresh(this)
         if (handle != 0L) {
             RustTunnel.nativeStop(handle)
@@ -455,8 +441,7 @@ class YamabikoRustVpnService : VpnService() {
     }
 
     override fun onRevoke() {
-        stopTunnel()
-        stopSelf()
+        main.post { stopTunnel(); stopSelf() }
     }
 
     private fun buildNotification(): Notification {
@@ -480,5 +465,15 @@ class YamabikoRustVpnService : VpnService() {
         /** Whether the service is holding a tunnel (read by the UI through the channel). */
         @Volatile
         var isUp = false
+
+        @Volatile private var switchError: String? = null
+
+        fun stats(): String {
+            val raw = RustTunnel.nativeStats()
+            val error = switchError ?: return raw
+            val stats = org.json.JSONObject(raw)
+            return stats.put("switch_err", error).put("switching", false)
+                .put("up", isUp && stats.optBoolean("up")).toString()
+        }
     }
 }

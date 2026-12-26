@@ -1,6 +1,6 @@
 // Yamabiko Rust — add / edit one node (with 高级网络选项).
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'app_state.dart';
 import 'glass.dart';

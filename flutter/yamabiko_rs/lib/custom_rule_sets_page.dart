@@ -3,7 +3,7 @@
 // (domain / ipcidr), a target (direct / proxy / block), plus a manual refresh
 // and a default target for new sets.
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'custom_rule_sets.dart';
 

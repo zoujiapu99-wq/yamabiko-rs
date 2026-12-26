@@ -45,10 +45,11 @@ class LocalTlsRelay(private val host: String, private val port: Int) {
                 // ConnectException (ECONNREFUSED) before the handshake, so it
                 // must be inside the try or the relay thread crashes the app.
                 val s = ctx.socketFactory.createSocket(host, port) as SSLSocket
+                tls = s
+                if (closed) { s.close(); return }
                 s.soTimeout = 8000
                 s.startHandshake()
                 s.soTimeout = 0
-                tls = s
                 val input = DataInputStream(s.inputStream)
                 val output = DataOutputStream(s.outputStream)
 

@@ -138,6 +138,48 @@ impl Config {
 
 // ---- stats ----
 
+/// A small log-scale histogram of RTT samples, reset on read so the
+/// percentiles describe the last window. 64 buckets cover 1µs..64s in
+/// powers of two, which is enough resolution to see jitter.
+struct RttHist {
+    buckets: [u32; 64],
+    total: u32,
+}
+
+impl RttHist {
+    fn new() -> Self {
+        Self { buckets: [0; 64], total: 0 }
+    }
+
+    fn record(&mut self, d: Duration) {
+        let us = d.as_micros().max(1) as u64;
+        // bucket = floor(log2(us)), 0..63
+        let b = (63 - us.leading_zeros()) as usize;
+        let b = b.min(63);
+        self.buckets[b] += 1;
+        self.total += 1;
+    }
+
+    fn percentile(&self, p: f64) -> u64 {
+        if self.total == 0 {
+            return 0;
+        }
+        let target = ((self.total as f64) * p).ceil() as u32;
+        let mut seen = 0u32;
+        for (i, &c) in self.buckets.iter().enumerate() {
+            seen += c;
+            if seen >= target {
+                // Bucket i spans [2^i, 2^(i+1)) µs; report the bucket's
+                // midpoint, clamped to a u64 that fits microseconds.
+                let lo = 1u64.checked_shl(i as u32).unwrap_or(u64::MAX);
+                let hi = lo.saturating_mul(2);
+                return lo.saturating_add(hi.saturating_sub(lo) / 2);
+            }
+        }
+        u64::MAX
+    }
+}
+
 pub struct Stats {
     pub srtt: Duration,
     pub min_rtt: Duration,
@@ -174,6 +216,9 @@ pub struct Stats {
     pub path_rtt: Duration,
     pub packet_loss: f64,
     pub resume: &'static str,
+    /// RTT percentile estimates over the recent samples (microseconds).
+    pub rtt_p50_us: u64,
+    pub rtt_p95_us: u64,
 }
 
 // ---- the connection's own packet types ----
@@ -289,6 +334,7 @@ pub struct Conn {
     srtt: Duration,
     rttvar: Duration,
     latest_rtt: Duration,
+    rtt_hist: RttHist,
     min_rtt: Duration,
     pto_count: i32,
     last_eliciting: Option<Instant>,
@@ -388,6 +434,7 @@ impl Conn {
             srtt: Duration::ZERO,
             rttvar: Duration::ZERO,
             latest_rtt: Duration::ZERO,
+            rtt_hist: RttHist::new(),
             min_rtt: Duration::ZERO,
             pto_count: 0,
             last_eliciting: None,
@@ -799,7 +846,7 @@ impl Conn {
             .get(&id)
             .map(|s| {
                 let sb = s.borrow();
-                sb.fin_recv && sb.recv_next >= sb.recv_fin_off && sb.read_q.is_empty()
+                sb.err.is_some() || (sb.fin_recv && sb.recv_next >= sb.recv_fin_off && sb.read_q.is_empty())
             })
             .unwrap_or(true)
     }
@@ -874,6 +921,8 @@ impl Conn {
             path_rtt: self.cc.min_rtt,
             packet_loss: self.loss.share,
             resume: self.cr.outcome,
+            rtt_p50_us: self.rtt_hist.percentile(0.50),
+            rtt_p95_us: self.rtt_hist.percentile(0.95),
         }
     }
 
@@ -1184,6 +1233,7 @@ impl Conn {
             return;
         }
         self.latest_rtt = sample;
+        self.rtt_hist.record(sample);
         if self.min_rtt.is_zero() || sample < self.min_rtt {
             self.min_rtt = sample;
         }

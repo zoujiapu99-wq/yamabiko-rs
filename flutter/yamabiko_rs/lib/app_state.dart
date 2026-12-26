@@ -17,6 +17,7 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'custom_rule_sets.dart';
+import 'subscriptions.dart';
 import 'feedback.dart';
 import 'theme.dart';
 import 'update.dart';
@@ -64,6 +65,12 @@ class NodeConfig {
   });
 
   static const int defaultServerPort = 15300;
+
+  /// Identity of a node's connection settings, independent of its id and
+  /// display name. Used to keep a subscription node's stable id across a
+  /// refresh (and to detect a re-pointed node as "modified").
+  static String nodeKey(NodeConfig n) =>
+      '${n.server}|${n.password}|${n.sni}|${n.fec}|${n.transport}|${n.look}|${n.paths}|${n.hop}|${n.obfsPrefix}';
 
   /// Normalise the node address to `host:port`. A bare host gets the usual
   /// 15300 port, bare IPv6 gets brackets, and malformed input returns null so
@@ -381,6 +388,13 @@ class RustStats {
   final int rebuilt;
   final int repaired;
   final int repairs;
+  final int repairsLate;
+  final int repairsOver;
+  final int stripes;
+  final int stripePkts;
+  final int rttP50Us;
+  final int sessionAgeS;
+  final int rttP95Us;
   final int bw;
   final String cc;
   final String look; // '' | 'quic' | 'tls' — what the live session is using
@@ -429,6 +443,13 @@ class RustStats {
     required this.rebuilt,
     required this.repaired,
     required this.repairs,
+    this.repairsLate = 0,
+    this.repairsOver = 0,
+    this.stripes = 0,
+    this.stripePkts = 0,
+    this.rttP50Us = 0,
+    this.sessionAgeS = 0,
+    this.rttP95Us = 0,
     required this.bw,
     required this.cc,
     this.look = '',
@@ -489,6 +510,13 @@ class RustStats {
         rebuilt: n('rebuilt'),
         repaired: n('repaired'),
         repairs: n('repairs'),
+        repairsLate: n('repairs_late'),
+        repairsOver: n('repairs_over'),
+        stripes: n('stripes'),
+        stripePkts: n('stripe_pkts'),
+        rttP50Us: n('rtt_p50_us'),
+        sessionAgeS: n('session_age_s'),
+        rttP95Us: n('rtt_p95_us'),
         bw: n('bw'),
         cc: (m['cc'] as String?) ?? '',
         look: (m['look'] as String?) ?? '',
@@ -693,9 +721,15 @@ class AppState extends ChangeNotifier {
   List<String> perApp = [];
 
   // Subscription (订阅): a URL that serves tsubasa:// links.
-  String subUrl = '';
-  List<String> subNodeIds = [];
-  String subUpdated = '';
+  // 订阅：多个来源，每个有自己的 URL / 节点 / 更新时间（旧版单订阅在
+  // load() 时迁移成 sources[0]，subUrl/subNodeIds/subUpdated 作为兼容 getter）。
+  List<SubSource> subSources = [];
+
+  /// 兼容接口：第一个来源的 URL / 节点 / 更新时间。
+  String get subUrl => subSources.isEmpty ? '' : subSources.first.url;
+  String get subUpdated => subSources.isEmpty ? '' : subSources.first.updated;
+  List<String> get subNodeIds =>
+      subSources.isEmpty ? const [] : subSources.first.nodeIds;
 
   // 流量账本: day key (yyyy-mm-dd) -> [up, down, directUp, directDown] bytes.
   Map<String, List<int>> trafficDays = {};
@@ -1072,9 +1106,23 @@ class AppState extends ChangeNotifier {
     unawaited(autoRefreshRulesPack());
     perAppMode = sp.getString('per_app_mode') ?? 'off';
     perApp = sp.getStringList('per_app') ?? [];
-    subUrl = sp.getString('sub_url') ?? '';
-    subNodeIds = sp.getStringList('sub_nodes') ?? [];
-    subUpdated = sp.getString('sub_updated') ?? '';
+    subSources = SubSource.listFromJson(sp.getString('sub_sources') ?? '');
+    if (subSources.isEmpty) {
+      // 迁移旧版单订阅
+      final legacyUrl = sp.getString('sub_url') ?? '';
+      final legacyIds = sp.getStringList('sub_nodes') ?? [];
+      if (legacyUrl.isNotEmpty) {
+        subSources = [
+          SubSource(
+            id: 'sub-${DateTime.now().millisecondsSinceEpoch}',
+            url: legacyUrl,
+            updated: sp.getString('sub_updated') ?? '',
+            nodeIds: legacyIds,
+          ),
+        ];
+        await sp.setString('sub_sources', SubSource.listToJson(subSources));
+      }
+    }
 
     nodes.clear();
     final rawNodes = sp.getString('nodes');
@@ -1861,20 +1909,19 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// Fetches the subscription at [url] and replaces the nodes the last
-  /// subscription gave; nodes added by hand stay. Returns '' on success, a
-  /// message otherwise.
-  Future<String> updateSubscription(String url) async {
+  /// Fetch a subscription URL and parse it. Returns the fetch error ('' ok)
+  /// and the parsed nodes (null when the fetch failed).
+  Future<({String error, List<NodeConfig>? nodes})> _fetchSubscription(String url) async {
     final u = url.trim();
-    if (u.isEmpty) return '订阅链接为空';
+    if (u.isEmpty) return (error: '订阅链接为空', nodes: null);
     final Uri uri;
     try {
       uri = Uri.parse(u);
     } catch (_) {
-      return '订阅链接无效';
+      return (error: '订阅链接无效', nodes: null);
     }
     if (uri.scheme != 'http' && uri.scheme != 'https') {
-      return '订阅链接需要 http(s)://';
+      return (error: '订阅链接需要 http(s)://', nodes: null);
     }
     String text;
     try {
@@ -1887,7 +1934,7 @@ class AppState extends ChangeNotifier {
         req.headers.set('User-Agent', 'yamabiko-rust');
         final resp = await req.close().timeout(const Duration(seconds: 20));
         if (resp.statusCode != 200) {
-          return '订阅服务器返回 ${resp.statusCode}';
+          return (error: '订阅服务器返回 ${resp.statusCode}', nodes: null);
         }
         text = await resp
             .transform(utf8.decoder)
@@ -1897,66 +1944,164 @@ class AppState extends ChangeNotifier {
         client.close(force: true);
       }
     } catch (e) {
-      return '订阅更新失败：$e';
+      return (error: '订阅更新失败：$e', nodes: null);
     }
-
     final parsed = parseSubscriptionText(text);
-    if (parsed.isEmpty) return '订阅里没有 tsubasa:// 节点';
+    if (parsed.isEmpty) return (error: '订阅里没有 tsubasa:// 节点', nodes: null);
+    return (error: '', nodes: parsed);
+  }
 
-    String nodeKey(NodeConfig n) =>
-        '${n.server}|${n.password}|${n.sni}|${n.fec}|${n.transport}|${n.look}|${n.paths}|${n.hop}|${n.obfsPrefix}';
+  /// Compute what refreshing [source] would do, without applying it.
+  /// The caller fetches ([offline] nodes when previewing a cached list),
+  /// or this fetches from the network when [fetch] is true.
+  Future<({String error, SubDiff? diff, List<NodeConfig>? fresh})>
+      previewSubscription(SubSource source, {List<NodeConfig>? parsed, bool fetch = true}) async {
+    List<NodeConfig>? nodesIn = parsed;
+    if (nodesIn == null && fetch) {
+      final r = await _fetchSubscription(source.url);
+      if (r.error.isNotEmpty) return (error: r.error, diff: null, fresh: null);
+      nodesIn = r.nodes!;
+    }
+    if (nodesIn == null) return (error: '没有可预览的节点列表', diff: null, fresh: null);
+    final oldOwned = <NodeConfig>[
+      for (final e in source.nodeIds)
+        for (final n in nodes)
+          if (n.id == e) n,
+    ];
+    // Keep ids stable: same key -> same id as before, otherwise a new id.
+    final oldByKey = <String, String>{
+      for (final n in oldOwned) NodeConfig.nodeKey(n): n.id,
+    };
     final fresh = <NodeConfig>[];
     final seen = <String>{};
-    for (final n in parsed) {
-      // A subscription listing several nodes on the same server+password
-      // with different SNI / FEC / transport (QUIC direct vs TLS relay,
-      // FEC on vs off) is not a duplicate: the old key swallowed those.
-      final key = nodeKey(n);
-      if (seen.add(key)) fresh.add(n);
-    }
-    final oldIds = subNodeIds.toSet();
-    final oldByKey = <String, String>{
-      for (final n in nodes)
-        if (oldIds.contains(n.id)) nodeKey(n): n.id,
-    };
-    nodes.removeWhere((n) => oldIds.contains(n.id));
-    // Keep a subscription node's stable id across refreshes (and therefore
-    // its channel/active-node links). Only genuinely new endpoints get a new id.
     final used = <String>{for (final n in nodes) n.id};
-    for (final n in fresh) {
-      final existing = oldByKey[nodeKey(n)];
-      late String id;
-      if (existing == null) {
-        id = _newNodeId();
+    for (final raw in nodesIn) {
+      final key = NodeConfig.nodeKey(raw);
+      if (!seen.add(key)) continue;
+      final existing = oldByKey[key];
+      if (existing != null) {
+        raw.id = existing;
+      } else {
+        var id = _newNodeId();
         var k = 0;
         while (!used.add(id)) {
-          id = '${n.id}-${++k}';
+          id = '${raw.id}-${++k}';
         }
-      } else {
-        id = existing;
-        used.add(id);
+        raw.id = id;
       }
-      n.id = id;
-      nodes.add(n);
+      fresh.add(raw);
     }
-    subNodeIds = [for (final n in fresh) n.id];
-    if (activeNodeId.isEmpty && nodes.isNotEmpty) {
-      activeNodeId = nodes.first.id;
-    } else if (!nodes.any((n) => n.id == activeNodeId) && nodes.isNotEmpty) {
-      activeNodeId = nodes.first.id;
-    }
-    subUrl = u;
+    final diff = diffSubNodes(
+      oldNodes: oldOwned,
+      fresh: fresh,
+      activeId: activeNodeId,
+    );
+    return (error: '', diff: diff, fresh: fresh);
+  }
+
+  /// Fetch [source]'s URL, compute the diff and apply it. Returns the
+  /// error, or '' with the diff that was applied.
+  ///
+  /// Apply strategy: nodes the source gave before are removed, the fresh
+  /// list is appended with stable ids, and the source's nodeIds replaced.
+  /// Nodes from other sources / manual nodes are untouched. If the active
+  /// node was removed, it falls back to the first remaining node.
+  Future<({String error, SubDiff? diff})> refreshSubscription(SubSource source) async {
+    final r = await previewSubscription(source, fetch: true);
+    if (r.error.isNotEmpty) return (error: r.error, diff: null);
+    final fresh = r.fresh!;
+    final diff = r.diff!;
+    final gone = diff.removedIds.toSet();
+    nodes.removeWhere((n) => gone.contains(n.id));
+    nodes.addAll(fresh);
+    source.nodeIds = [for (final n in fresh) n.id];
+    source.nodeCount = fresh.length;
     final now = DateTime.now();
     String two(int v) => v.toString().padLeft(2, '0');
-    subUpdated =
+    source.updated =
         '${now.year}-${two(now.month)}-${two(now.day)} ${two(now.hour)}:${two(now.minute)}';
-    final sp = await SharedPreferences.getInstance();
-    await sp.setString('sub_url', subUrl);
-    await sp.setStringList('sub_nodes', subNodeIds);
-    await sp.setString('sub_updated', subUpdated);
+    if (activeNodeId.isEmpty && nodes.isNotEmpty) {
+      activeNodeId = nodes.first.id;
+    } else if (nodes.any((n) => n.id == activeNodeId) == false && nodes.isNotEmpty) {
+      activeNodeId = nodes.first.id;
+    }
+    await _persistSubSources();
     await _persistNodes();
     notifyListeners();
+    return (error: '', diff: diff);
+  }
+
+  /// 兼容旧版：把 URL 当成首个订阅源保存并更新。
+  Future<String> updateSubscription(String url) async {
+    final u = url.trim();
+    if (u.isEmpty) return '订阅链接为空';
+    var src = subSources.isNotEmpty ? subSources.first : null;
+    if (src == null) {
+      src = SubSource(id: 'sub-${DateTime.now().millisecondsSinceEpoch}', url: u);
+      subSources.add(src);
+    } else {
+      src.url = u;
+    }
+    final r = await refreshSubscription(src);
+    if (r.error.isNotEmpty) {
+      // 更新失败时不要把新 URL 留在源上（旧版也不留）
+      await _persistSubSources();
+      return r.error;
+    }
     return '';
+  }
+
+  /// Add a new subscription source (does not fetch it yet).
+  Future<SubSource> addSubSource({required String url, String name = ''}) async {
+    final src = SubSource(
+      id: 'sub-${DateTime.now().millisecondsSinceEpoch}-${subSources.length}',
+      url: url.trim(),
+      name: name.trim(),
+    );
+    subSources.add(src);
+    await _persistSubSources();
+    notifyListeners();
+    return src;
+  }
+
+  Future<void> removeSubSource(String id) async {
+    final src = subSources.where((s) => s.id == id).toList();
+    if (src.isEmpty) return;
+    subSources.removeWhere((s) => s.id == id);
+    final gone = src.first.nodeIds.toSet();
+    final removedActive = gone.contains(activeNodeId);
+    nodes.removeWhere((n) => gone.contains(n.id));
+    if (removedActive && nodes.isNotEmpty) activeNodeId = nodes.first.id;
+    await _persistSubSources();
+    await _persistNodes();
+    notifyListeners();
+  }
+
+  Future<void> setSubEnabled(String id, bool on) async {
+    for (final s in subSources) {
+      if (s.id == id) s.enabled = on;
+    }
+    await _persistSubSources();
+    notifyListeners();
+  }
+
+  Future<void> renameSubSource(String id, String name) async {
+    for (final s in subSources) {
+      if (s.id == id) s.name = name.trim();
+    }
+    await _persistSubSources();
+    notifyListeners();
+  }
+
+  Future<void> _persistSubSources() async {
+    final sp = await SharedPreferences.getInstance();
+    await sp.setString('sub_sources', SubSource.listToJson(subSources));
+    // 兼容旧键：保持第一个源同步
+    if (subSources.isNotEmpty) {
+      await sp.setString('sub_url', subSources.first.url);
+      await sp.setStringList('sub_nodes', subSources.first.nodeIds);
+      await sp.setString('sub_updated', subSources.first.updated);
+    }
   }
 
   /// The nodes a subscription body holds: plain or base64-wrapped tsubasa://
@@ -2084,7 +2229,10 @@ class AppState extends ChangeNotifier {
         }
       }
     }
-    subNodeIds.removeWhere((x) => x == id);
+    for (final src in subSources) {
+      src.nodeIds.removeWhere((x) => x == id);
+    }
+    await _persistSubSources();
     if (wasActive) notifyListeners();
   }
 
