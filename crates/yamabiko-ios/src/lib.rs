@@ -107,6 +107,7 @@ fn route_domestic(s: &str) -> Option<[u8; 2]> {
 }
 
 struct LaneCfg {
+    fec: bool,
     name: String,
     server: String,
     password: String,
@@ -117,7 +118,7 @@ struct LaneCfg {
 fn parse_lanes(text: &str) -> Vec<LaneCfg> {
     let mut out = Vec::new();
     for line in text.lines() {
-        let mut it = line.splitn(5, '\u{1f}');
+        let mut it = line.split('\u{1f}');
         let (Some(name), Some(server), Some(password), Some(sni), Some(paths)) =
             (it.next(), it.next(), it.next(), it.next(), it.next())
         else { continue; };
@@ -125,6 +126,7 @@ fn parse_lanes(text: &str) -> Vec<LaneCfg> {
             continue;
         }
         out.push(LaneCfg {
+            fec: it.next() != Some("false"),
             name: name.trim().to_string(),
             server: server.trim().to_string(),
             password: password.to_string(),
@@ -211,7 +213,7 @@ fn run_engine(server: String, password: String, sni: String, rules_text: String,
                 let fs = match UdpSocket::bind("127.0.0.1:0") { Ok(s) => s, Err(fe) => { set_err(format!("fallback bind: {fe}")); return; } };
                 if let Err(fe) = fs.connect(&fallback) { set_err(format!("fallback connect: {fe}")); return; }
                 match Tunnel::connect_look_paths(fs, psk, &sni, Duration::from_secs(6), paths.max(1)) {
-                    Ok(t) => { log("handshake: TLS fallback succeeded"); t }
+                    Ok(t) => { log("handshake: TLS fallback succeeded"); t.via_tls() }
                     Err(fe) => { set_err(format!("handshake: {e}; TLS fallback: {fe}")); return; }
                 }
             } else { set_err(format!("handshake: {e}")); return; }
@@ -226,7 +228,7 @@ fn run_engine(server: String, password: String, sni: String, rules_text: String,
     for cfg in lane_cfgs {
         let psk_text = cfg.password.clone();
         let name = cfg.name.clone();
-        lane_handles.push((name, std::thread::spawn(move || {
+        lane_handles.push((name, cfg.fec, std::thread::spawn(move || {
             let lpsk = psk_for(psk_text.as_bytes());
             let sock = bind_udp_for(&cfg.server).ok()?;
             sock.connect(&cfg.server).ok()?;
@@ -235,13 +237,15 @@ fn run_engine(server: String, password: String, sni: String, rules_text: String,
     }
     let mut lane_tunnels: Vec<Tunnel> = Vec::new();
     let mut lane_map: std::collections::HashMap<String, u8> = std::collections::HashMap::new();
-    for (name, handle) in lane_handles {
+    let mut lane_fec = Vec::new();
+    for (name, fec, handle) in lane_handles {
         match handle.join().ok().flatten() {
             Some(t) => {
                 let idx = (lane_tunnels.len() + 1) as u8;
                 log(&format!("lane {}: tunnel up: session {:08x} paths {}", name, t.session.id(), t.path_count()));
                 lane_map.insert(name, idx);
                 lane_tunnels.push(t);
+                lane_fec.push(fec);
             }
             None => log(&format!("lane {}: handshake failed", name)),
         }
@@ -258,18 +262,18 @@ fn run_engine(server: String, password: String, sni: String, rules_text: String,
     let mut dns_desk = names::DnsDesk::new(rules);
     log(&format!("rules loaded: {} lines, {} parsed", rule_count, rules_base.len()));
 
-    let make_conn = || Conn::new(StreamConfig {
+    let make_conn = |fec| Conn::new(StreamConfig {
         client: true,
         max_packet: 1200,
         stream_window: 16 << 20,
         conn_window: 64 << 20,
-        tail_repair: FEC_ON.load(Ordering::SeqCst),
-        fec: FEC_ON.load(Ordering::SeqCst),
+        tail_repair: fec,
+        fec,
         keepalive: Some(Duration::from_secs(5)),
         ..StreamConfig::default()
     });
-    let mut conns: Vec<Conn> = vec![make_conn()];
-    for _ in 0..lane_tunnels.len() { conns.push(make_conn()); }
+    let mut conns: Vec<Conn> = vec![make_conn(FEC_ON.load(Ordering::SeqCst))];
+    for &fec in &lane_fec { conns.push(make_conn(fec)); }
     let mut token: u32 = {
         use std::time::{SystemTime, UNIX_EPOCH};
         SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0) | 0xa500_0000
@@ -277,6 +281,7 @@ fn run_engine(server: String, password: String, sni: String, rules_text: String,
     let mut tokens: Vec<u32> = vec![token];
     for i in 0..lane_tunnels.len() { tokens.push(token.wrapping_add((i + 1) as u32)); }
     let mut fetch_job: Option<FetchDrive> = None;
+    let mut reconnects = 0u64;
 
     READY.store(1, Ordering::SeqCst);
     let mut tun_in = 0u64; let mut tun_out = 0u64; let mut sfx = 0u64; let mut sfrx = 0u64;
@@ -440,8 +445,13 @@ fn run_engine(server: String, password: String, sni: String, rules_text: String,
             let hops = tunnel.hops_json();
             let dns = dns_desk.stats_json();
             let dns_decisions = dns_desk.decisions_json();
+            let (peak, backpressure) = net.buffer_stats();
+            let look = tunnel.transport();
+            let fec = FEC_ON.load(Ordering::Relaxed);
+            let slots = tsubasa_core::direct::active();
+            let active = lane_tunnels.len() + 1;
             let j = format!(
-                "{{\"up\":true,\"session\":\"{:08x}\",\"paths\":{paths},\"tun_in\":{tun_in},\"tun_out\":{tun_out},\"v6\":{v6_skipped},\"six_flows\":{},\"tcp_in\":{tcp_in},\"flows\":{},\"sfx\":{sfx},\"sfrx\":{sfrx},\"sent\":{},\"recv\":{},\"tx_bytes\":{tx_bytes},\"rx_bytes\":{rx_bytes},\"sfx_bytes\":{sfx_bytes},\"sfrx_bytes\":{sfrx_bytes},\"raw_tx_bytes\":{raw_tx_bytes},\"raw_rx_bytes\":{raw_rx_bytes},\"rtt_us\":{},\"min_rtt_us\":{},\"loss_pm\":{},\"cwnd\":{},\"sent_pkts\":{},\"delivered\":{},\"lost\":{},\"rebuilt\":{},\"repaired\":{},\"repairs\":{},\"bw\":{},\"cc\":\"{cc}\",\"direct_flows\":{},\"direct_tx\":{},\"direct_rx\":{},\"hops\":{hops},\"dns\":{dns},\"dns_decisions\":{dns_decisions},\"err\":\"\"}}",
+                "{{\"look\":\"{look}\",\"fec\":{fec},\"diag\":{{\"peak_buf\":{peak},\"backpressure\":{backpressure},\"direct_slots\":{slots},\"reconnects\":{reconnects},\"lanes_active\":{active},\"lanes_retiring\":0}},\"up\":true,\"session\":\"{:08x}\",\"paths\":{paths},\"tun_in\":{tun_in},\"tun_out\":{tun_out},\"v6\":{v6_skipped},\"six_flows\":{},\"tcp_in\":{tcp_in},\"flows\":{},\"sfx\":{sfx},\"sfrx\":{sfrx},\"sent\":{},\"recv\":{},\"tx_bytes\":{tx_bytes},\"rx_bytes\":{rx_bytes},\"sfx_bytes\":{sfx_bytes},\"sfrx_bytes\":{sfrx_bytes},\"raw_tx_bytes\":{raw_tx_bytes},\"raw_rx_bytes\":{raw_rx_bytes},\"rtt_us\":{},\"min_rtt_us\":{},\"loss_pm\":{},\"cwnd\":{},\"sent_pkts\":{},\"delivered\":{},\"lost\":{},\"rebuilt\":{},\"repaired\":{},\"repairs\":{},\"bw\":{},\"cc\":\"{cc}\",\"direct_flows\":{},\"direct_tx\":{},\"direct_rx\":{},\"hops\":{hops},\"dns\":{dns},\"dns_decisions\":{dns_decisions},\"err\":\"\"}}",
                 tunnel.session.id(), net.six_flows(), net.flows(),
                 tunnel.sent, tunnel.recv,
                 st.srtt.as_micros(), st.min_rtt.as_micros(), (loss * 1000.0) as u64,
@@ -470,6 +480,7 @@ fn run_engine(server: String, password: String, sni: String, rules_text: String,
             if let Some(r) = tunnel.poll_reconnect() {
                 match r {
                     Ok(()) => {
+                        reconnects += 1;
                         log("session reconnected (background)");
                         if quiet > Duration::from_secs(120) {
                             net = new_net();
@@ -485,7 +496,7 @@ fn run_engine(server: String, password: String, sni: String, rules_text: String,
                             for i in 1..tokens.len() {
                                 tokens[i] = token.wrapping_add(i as u32);
                             }
-                            for c in conns.iter_mut() { *c = make_conn(); }
+                            for (i, c) in conns.iter_mut().enumerate() { *c = make_conn(if i == 0 { FEC_ON.load(Ordering::SeqCst) } else { lane_fec[i - 1] }); }
                             if let Some(f) = fetch_job.take() {
                                 f.job.deliver("{\"ok\":false,\"error\":\"session reset\"}".to_string());
                             }
@@ -564,8 +575,12 @@ pub extern "C" fn ym_start_ex(server: *const c_char, password: *const c_char, sn
     if let Ok(mut q) = in_q().lock() { q.clear(); }
     IN_BYTES.store(0, Ordering::Relaxed);
     if let Ok(mut q) = out_q().lock() { q.clear(); }
-    let fec = FEC_ON.load(Ordering::SeqCst);
     let server = cstr(server); let password = cstr(password); let sni = cstr(sni); let rules_text = cstr(rules);
+    // Versioned metadata travels through the existing rules ABI, so older
+    // Swift providers also honor Flutter's explicit FEC setting.
+    if let Some(value) = rules_text.lines().find_map(|l| l.strip_prefix("# yamabiko-fec:")) {
+        FEC_ON.store(value != "false", Ordering::SeqCst);
+    }
     let domestic = cstr(domestic); let lanes = cstr(lanes); let fallback = cstr(fallback);
     if server.is_empty() || password.is_empty() {
         set_err("server and password are required".into());
@@ -673,7 +688,7 @@ pub extern "C" fn ym_try_name(rules: *const c_char, host: *const c_char) -> *con
 pub extern "C" fn ym_rules_diag(rules: *const c_char) -> *const c_char {
     let rules_text = cstr(rules);
     let all = collect_rules(&rules_text);
-    let set = RuleSet::parse(&all);
+    let set = RuleSet::diagnose(&all);
     let out = set.diagnostics_json();
     tls_c(&TRY_C, &out)
 }

@@ -870,6 +870,10 @@ impl Conn {
             || self.ping_due
     }
 
+    pub fn needs_poll(&mut self, now: Instant) -> bool {
+        self.has_work() || self.next_deadline(now).is_some_and(|d| d <= now)
+    }
+
     pub fn ping(&mut self) {
         self.ping_due = true;
     }
@@ -3323,4 +3327,18 @@ mod tests {
         cfg.defaults();
         assert!(!cfg.tail_repair, "FEC off must also disable tail repair");
     }
+    #[test]
+    fn idle_lane_still_polls_expired_ack_and_control_timers() {
+        let mut c = Conn::new(Config::default());
+        let now = Instant::now();
+        c.ack_due = Some(now);
+        assert!(c.needs_poll(now));
+        c.ack_due = None;
+        c.quiet_due = Some(now);
+        assert!(c.needs_poll(now));
+        c.quiet_due = None;
+        c.mark_due = Some(now);
+        assert!(c.needs_poll(now));
+    }
+
 }

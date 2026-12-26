@@ -5,7 +5,7 @@
 //! rules, passes their text to `nativeStart`, and the stack sniffs a flow's
 //! first bytes (TLS SNI, HTTP Host, DNS query) before deciding its way.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +62,8 @@ impl RuleSet {
             .map(|(k, v)| (k.to_ascii_lowercase(), *v))
             .collect();
         let mut set = RuleSet::default();
+        let mut keywords = HashSet::new();
+        let mut cidrs = HashSet::new();
         for (line_no, raw) in text.lines().enumerate() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -69,10 +71,12 @@ impl RuleSet {
             }
             let mut it = line.split('|');
             let (Some(k), Some(v), Some(a)) = (it.next(), it.next(), it.next()) else {
+                set.bad_lines.push(line_no + 1);
                 continue;
             };
             let value = v.trim().trim_end_matches('.').to_ascii_lowercase();
-            if value.is_empty() {
+            if value.is_empty() || it.next().is_some() {
+                set.bad_lines.push(line_no + 1);
                 continue;
             }
             let action = match a.trim().to_ascii_lowercase().as_str() {
@@ -81,7 +85,7 @@ impl RuleSet {
                 "block" => Action::Block,
                 name => match lanes.get(name) {
                     Some(&idx) => Action::Lane(idx),
-                    None => continue,
+                    None => { set.bad_lines.push(line_no + 1); continue; },
                 },
             };
             let kind = k.trim().to_ascii_lowercase();
@@ -101,7 +105,7 @@ impl RuleSet {
                     }
                 }
                 "keyword" => {
-                    if set.keywords.iter().any(|(k, _, _)| *k == value) {
+                    if !keywords.insert(value.clone()) {
                         set.dup_lines.push(line_no + 1);
                     } else {
                         set.keywords.push((value, action, line_no + 1));
@@ -109,7 +113,7 @@ impl RuleSet {
                 }
                 "cidr" => {
                     if let Some((net, mask)) = parse_cidr(&value) {
-                        if set.cidrs.iter().any(|(n, m, _, _)| *n == net && *m == mask) {
+                        if !cidrs.insert((net, mask)) {
                             set.dup_lines.push(line_no + 1);
                         } else {
                             set.cidrs.push((net, mask, action, line_no + 1));
@@ -122,6 +126,19 @@ impl RuleSet {
             }
         }
         set
+    }
+
+    /// Diagnostic requests carry configured lane names in a comment, preserving
+    /// rule line numbers and the stable single-string platform ABI.
+    pub fn diagnose(text: &str) -> Self {
+        let mut lanes = HashMap::new();
+        for name in text.lines().filter_map(|l| l.strip_prefix("# yamabiko-lanes:")).flat_map(|l| l.split(',')) {
+            if !name.is_empty() && lanes.len() < 255 {
+                let id = (lanes.len() + 1) as u8;
+                lanes.entry(name.to_ascii_lowercase()).or_insert(id);
+            }
+        }
+        Self::parse_with_lanes(text, &lanes)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -563,5 +580,23 @@ mod tests {
         );
         let d = set.diagnostics_json();
         assert_eq!(d, "{\"dup\":[2],\"bad\":[3,4]}");
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_regression {
+    use super::*;
+    #[test]
+    fn configured_lanes_and_all_malformed_lines() {
+        let r = RuleSet::diagnose("exact|ok|Game\nexact||proxy\nwrong\nexact|x|unknown\nexact|x|proxy|extra\n# yamabiko-lanes:game");
+        assert_eq!(r.domain("ok"), Some(Action::Lane(1)));
+        assert_eq!(r.bad_lines, vec![2, 3, 4, 5]);
+    }
+    #[test]
+    fn normalized_duplicates_keep_first_action() {
+        let r = RuleSet::parse("keyword|Foo|direct\nkeyword|foo|block\ncidr|10.1.0.1/16|proxy\ncidr|10.1.0.0/16|block");
+        assert_eq!(r.dup_lines, vec![2, 4]);
+        assert_eq!(r.domain("food"), Some(Action::Direct));
+        assert_eq!(r.ipv4("10.1.2.3".parse().unwrap()), Some(Action::Tunnel));
     }
 }

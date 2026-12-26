@@ -71,11 +71,11 @@ class _SplitPageState extends State<SplitPage> {
             final s = AppState.instance;
             // Rule diagnostics: duplicate / malformed lines, refreshed only
             // when the rule text changes (not on every stats tick).
-            final sig = '${s.nameRules.length}|${s.nameRules.map((r) => r.kind + r.value + r.verdict).join(',')}';
+            final sig = '${s.rulesWire}|${s.lanes.keys.join(',')}';
             if (sig != _ruleDiagSig) {
               _ruleDiagSig = sig;
               s.rulesDiag().then((d) {
-                if (mounted) setState(() => _ruleDiag = d);
+                if (mounted && sig == _ruleDiagSig) setState(() => _ruleDiag = d);
               });
             }
             final st = s.stats;
@@ -1105,7 +1105,7 @@ class _SplitPageState extends State<SplitPage> {
                   setLocal(() => error = '通道名只能是 1-32 位字母、数字、- 或 _');
                   return;
                 }
-                if (AppState.instance.lanes.containsKey(v)) {
+                if (AppState.instance.lanes.keys.any((k) => k.toLowerCase() == v.toLowerCase()) || const {'direct', 'proxy', 'tunnel', 'block'}.contains(v.toLowerCase())) {
                   setLocal(() => error = '已有同名通道');
                   return;
                 }

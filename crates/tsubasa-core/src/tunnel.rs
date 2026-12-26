@@ -196,6 +196,7 @@ struct Fields {
 }
 
 pub struct Tunnel {
+    tls_relay: bool,
     /// Fixed slots for the session's path ids. A slot is `None` while its
     /// background handshake is pending; extra paths attach as they succeed.
     socks: Vec<Option<UdpSocket>>,
@@ -237,6 +238,9 @@ pub struct Tunnel {
 }
 
 impl Tunnel {
+    pub fn via_tls(mut self) -> Self { self.tls_relay = true; self }
+    pub fn transport(&self) -> &'static str { if self.tls_relay { "tls" } else { "quic" } }
+
     /// Ask the kernel for deep UDP queues. At 1 Gbps a default 128–208 KB
     /// socket buffer holds only a few milliseconds of bursts; the tunnel
     /// otherwise drops packets in the kernel before BBR/FEC can see them.
@@ -412,6 +416,7 @@ impl Tunnel {
         });
         fields.want_hops = session.peer_caps() & (1 << 6) != 0;
         Ok(Tunnel {
+            tls_relay: false,
             socks,
             pending_paths,
             session,
@@ -733,7 +738,8 @@ impl Tunnel {
         let sock = UdpSocket::bind(bind).map_err(|e| format!("reconnect bind: {e}"))?;
         sock.connect(peer).map_err(|e| format!("reconnect connect: {e}"))?;
         let paths = self.path_count();
-        let fresh = Self::connect_look_paths(sock, self.psk, &self.sni, timeout, paths)?;
+        let mut fresh = Self::connect_look_paths(sock, self.psk, &self.sni, timeout, paths)?;
+        fresh.tls_relay = self.tls_relay;
         *self = fresh;
         Ok(())
     }
@@ -783,6 +789,7 @@ impl Tunnel {
     pub fn dead() -> Tunnel {
         let dummy = Session::dead();
         Tunnel {
+            tls_relay: false,
             socks: Vec::new(),
             pending_paths: None,
             session: dummy,
@@ -831,7 +838,8 @@ impl Tunnel {
     pub fn poll_reconnect(&mut self) -> Option<Result<(), String>> {
         let rx = self.reconnect_rx.as_ref()?;
         match rx.try_recv() {
-            Ok(Ok(fresh)) => {
+            Ok(Ok(mut fresh)) => {
+                fresh.tls_relay = self.tls_relay;
                 self.reconnect_rx = None;
                 self.reconnect_started = Instant::now().checked_sub(Duration::ZERO).unwrap();
                 let old_rr = self.rr;

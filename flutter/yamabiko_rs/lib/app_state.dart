@@ -18,6 +18,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'custom_rule_sets.dart';
 import 'subscriptions.dart';
+import 'lane_config.dart';
 import 'feedback.dart';
 import 'theme.dart';
 import 'update.dart';
@@ -70,7 +71,7 @@ class NodeConfig {
   /// display name. Used to keep a subscription node's stable id across a
   /// refresh (and to detect a re-pointed node as "modified").
   static String nodeKey(NodeConfig n) =>
-      '${n.server}|${n.password}|${n.sni}|${n.fec}|${n.transport}|${n.look}|${n.paths}|${n.hop}|${n.obfsPrefix}';
+      jsonEncode([n.server, n.password, n.sni, n.fec, n.transport, n.look, n.paths, n.hop, n.obfsPrefix, n.mtu, n.tunAddr, n.obfs]);
 
   /// Normalise the node address to `host:port`. A bare host gets the usual
   /// 15300 port, bare IPv6 gets brackets, and malformed input returns null so
@@ -1085,7 +1086,8 @@ class AppState extends ChangeNotifier {
       try {
         final m = jsonDecode(rawLanes);
         if (m is Map) {
-          lanes = {for (final e in m.entries) '${e.key}': '${e.value}'};
+          lanes = normalizeLanes(m);
+          await sp.setString('lanes', jsonEncode(lanes));
         }
       } catch (_) {}
     }
@@ -1265,6 +1267,7 @@ class AppState extends ChangeNotifier {
     if (rulesPackPath.isNotEmpty && File(rulesPackPath).existsSync()) {
       lines.add('@$rulesPackPath');
     }
+    lines.add('# yamabiko-fec:${activeNode?.fec ?? true}');
     return lines.join('\n');
   }
 
@@ -1292,7 +1295,7 @@ class AppState extends ChangeNotifier {
   Future<Map<String, dynamic>> rulesDiag() async {
     try {
       final raw = await _ch.invokeMethod<String>('rulesDiag', {
-        'rules': rulesWire,
+        'rules': '$rulesWire\n# yamabiko-lanes:${lanes.keys.join(',')}',
       }) ?? '{}';
       final m = jsonDecode(raw);
       if (m is Map) {
@@ -1482,14 +1485,16 @@ class AppState extends ChangeNotifier {
       }
       if (n == null || n.server.isEmpty || n.password.isEmpty) continue;
       b.writeln(
-        '${e.key}\u001f${n.server}\u001f${n.password}\u001f${n.sni}\u001f${effectivePaths(n)}',
+        '${e.key}\u001f${n.server}\u001f${n.password}\u001f${n.sni}\u001f${effectivePaths(n)}\u001f${n.fec}',
       );
     }
     return b.toString();
   }
 
   Future<void> setLane(String name, String nodeId) async {
-    lanes = {...lanes, name.trim(): nodeId};
+    final key = laneKey(name);
+    if (normalizeLanes({key: nodeId}).isEmpty) throw ArgumentError('无效通道名');
+    lanes = normalizeLanes({...lanes, key: nodeId});
     final sp = await SharedPreferences.getInstance();
     await sp.setString('lanes', jsonEncode(lanes));
     notifyListeners();
@@ -1968,29 +1973,7 @@ class AppState extends ChangeNotifier {
         for (final n in nodes)
           if (n.id == e) n,
     ];
-    // Keep ids stable: same key -> same id as before, otherwise a new id.
-    final oldByKey = <String, String>{
-      for (final n in oldOwned) NodeConfig.nodeKey(n): n.id,
-    };
-    final fresh = <NodeConfig>[];
-    final seen = <String>{};
-    final used = <String>{for (final n in nodes) n.id};
-    for (final raw in nodesIn) {
-      final key = NodeConfig.nodeKey(raw);
-      if (!seen.add(key)) continue;
-      final existing = oldByKey[key];
-      if (existing != null) {
-        raw.id = existing;
-      } else {
-        var id = _newNodeId();
-        var k = 0;
-        while (!used.add(id)) {
-          id = '${raw.id}-${++k}';
-        }
-        raw.id = id;
-      }
-      fresh.add(raw);
-    }
+    final fresh = reconcileSubNodes(oldOwned, nodesIn);
     final diff = diffSubNodes(
       oldNodes: oldOwned,
       fresh: fresh,
@@ -2006,13 +1989,13 @@ class AppState extends ChangeNotifier {
   /// list is appended with stable ids, and the source's nodeIds replaced.
   /// Nodes from other sources / manual nodes are untouched. If the active
   /// node was removed, it falls back to the first remaining node.
-  Future<({String error, SubDiff? diff})> refreshSubscription(SubSource source) async {
-    final r = await previewSubscription(source, fetch: true);
+  Future<({String error, SubDiff? diff})> refreshSubscription(SubSource source, {List<NodeConfig>? parsed}) async {
+    final r = await previewSubscription(source, parsed: parsed, fetch: parsed == null);
     if (r.error.isNotEmpty) return (error: r.error, diff: null);
     final fresh = r.fresh!;
     final diff = r.diff!;
-    final gone = diff.removedIds.toSet();
-    nodes.removeWhere((n) => gone.contains(n.id));
+    final owned = source.nodeIds.toSet();
+    nodes.removeWhere((n) => owned.contains(n.id));
     nodes.addAll(fresh);
     source.nodeIds = [for (final n in fresh) n.id];
     source.nodeCount = fresh.length;

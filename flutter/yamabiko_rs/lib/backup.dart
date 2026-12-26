@@ -12,6 +12,7 @@ import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'app_state.dart';
+import 'lane_config.dart';
 import 'design.dart';
 import 'theme.dart';
 
@@ -638,6 +639,10 @@ class ConfigBackup {
   /// after v1 and is optional); the version bump marks the schema that has
   /// `sub_sources`, so an old file simply lacks those keys.
   static Map<String, Object?> _migrate(Map<String, Object?> prefs, int from) {
+    if (prefs['lanes'] is String) {
+      try { prefs['lanes'] = normalizeLanesJson(prefs['lanes'] as String); }
+      catch (_) { throw const BackupException('通道配置格式错误'); }
+    }
     if (from >= _version) return prefs;
     return prefs;
   }

@@ -147,7 +147,7 @@ pub struct FetchDrive {
     /// the tunnel (this is what the user pays for and what the cap uses).
     chunked: bool,
     /// Feed state for chunk framing: 0 = reading size line, 1 = in data,
-    /// 2 = after data CRLF, 3 = done; `chunk_rem` is what is left of the
+    /// 2 = after data CRLF, 3 = trailers, 4 = done; `chunk_rem` is what is left of the
     /// current chunk.
     chunk_state: u8,
     chunk_rem: u64,
@@ -204,7 +204,7 @@ impl FetchDrive {
         if self.head_done && self.err.is_empty() {
             if self.status != 200 {
                 self.err = format!("the test file answered {}", self.status);
-            } else if self.wire_bytes >= self.job.max_bytes as u64 {
+            } else if (self.chunked && self.chunk_state == 4) || self.wire_bytes >= self.job.max_bytes as u64 {
                 self.err = String::new();
                 return Some(self.finish(conn, now, None));
             }
@@ -219,6 +219,9 @@ impl FetchDrive {
         if conn.stream_finished(self.stream) {
             if !self.head_done {
                 return Some(self.finish(conn, now, Some("closed before a response")));
+            }
+            if self.chunked && self.chunk_state != 4 {
+                return Some(self.finish(conn, now, Some("chunked body ended early")));
             }
             if let Some(cl) = self.content_len {
                 if self.body_bytes < cl {
@@ -390,47 +393,48 @@ impl FetchDrive {
             self.body_bytes += d.len() as u64;
             return;
         }
-        while !d.is_empty() {
+        while !d.is_empty() && self.err.is_empty() {
             match self.chunk_state {
-                0 => {
-                    // size line, ends with CRLF
-                    match d.iter().position(|b| *b == b'\n') {
-                        Some(i) => {
-                            self.chunk_line.extend_from_slice(&d[..i]);
-                            if self.chunk_line.last() == Some(&b'\r') {
-                                self.chunk_line.pop();
-                            }
-                            let ln = String::from_utf8_lossy(&self.chunk_line);
-                            let sz = ln.split(';').next().and_then(|h| u64::from_str_radix(h.trim(), 16).ok()).unwrap_or(0);
-                            self.chunk_line.clear();
-                            self.chunk_rem = sz;
-                            d = &d[i + 1..];
-                            self.chunk_state = if sz == 0 { 3 } else { 1 };
+                0 | 2 | 3 => {
+                    let byte = d[0];
+                    d = &d[1..];
+                    self.chunk_line.push(byte);
+                    if self.chunk_line.len() > 8192 {
+                        self.err = "chunk framing line too long".into();
+                        return;
+                    }
+                    if byte != b'\n' { continue; }
+                    if !self.chunk_line.ends_with(b"\r\n") {
+                        self.err = "invalid chunk CRLF".into(); return;
+                    }
+                    let line = &self.chunk_line[..self.chunk_line.len() - 2];
+                    match self.chunk_state {
+                        0 => {
+                            let size = line.split(|b| *b == b';').next().unwrap_or_default();
+                            let parsed = std::str::from_utf8(size).ok()
+                                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                                .and_then(|s| u64::from_str_radix(s, 16).ok());
+                            let Some(size) = parsed else { self.err = "invalid chunk size".into(); return; };
+                            self.chunk_rem = size;
+                            self.chunk_state = if size == 0 { 3 } else { 1 };
                         }
-                        None => {
-                            self.chunk_line.extend_from_slice(d);
-                            return;
+                        2 => {
+                            if !line.is_empty() { self.err = "invalid chunk delimiter".into(); return; }
+                            self.chunk_state = 0;
+                        }
+                        _ => {
+                            if line.is_empty() { self.chunk_state = 4; }
+                            else if !line.contains(&b':') { self.err = "invalid chunk trailer".into(); return; }
                         }
                     }
+                    self.chunk_line.clear();
                 }
                 1 => {
                     let take = std::cmp::min(d.len() as u64, self.chunk_rem) as usize;
                     self.body_bytes += take as u64;
                     self.chunk_rem -= take as u64;
                     d = &d[take..];
-                    if self.chunk_rem == 0 {
-                        self.chunk_state = 2;
-                    }
-                }
-                2 => {
-                    // consume CRLF after the data; tolerate either one
-                    match d.iter().position(|b| *b == b'\n') {
-                        Some(i) => {
-                            d = &d[i + 1..];
-                            self.chunk_state = 0;
-                        }
-                        None => return,
-                    }
+                    if self.chunk_rem == 0 { self.chunk_state = 2; }
                 }
                 _ => return,
             }
@@ -524,4 +528,22 @@ mod tests {
         assert_eq!(d.body_bytes, 11, "payload must be hello world only");
         assert_eq!(d.wire_bytes, wire.len() as u64);
     }
+    #[test]
+    fn chunked_trailers_and_invalid_framing() {
+        for wire in [b"0\r\nX-Test: yes\r\n\r\n".as_slice(), b"1\r\nx\r\n0\r\n\r\n"] {
+            let mut d = mk_drive(); d.chunked = true;
+            for byte in wire { d.feed_body(&[*byte], Instant::now()); }
+            assert_eq!(d.chunk_state, 4);
+            assert!(d.err.is_empty());
+        }
+        for wire in [b"wat\r\n".as_slice(), b"1\r\nx!\r\n", b"0\r\nbad\r\n"] {
+            let mut d = mk_drive(); d.chunked = true;
+            d.feed_body(wire, Instant::now());
+            assert!(!d.err.is_empty());
+        }
+        let mut d = mk_drive(); d.chunked = true;
+        d.feed_body(b"0\r\nX-Test: yes\r\n", Instant::now());
+        assert_eq!(d.chunk_state, 3, "must wait for final trailer CRLF");
+    }
+
 }

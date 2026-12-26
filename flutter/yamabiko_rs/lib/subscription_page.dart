@@ -89,7 +89,7 @@ class _SubscriptionPageState extends State<SubscriptionPage> {
       _busy = true;
     });
     final s = AppState.instance;
-    final r = await s.refreshSubscription(src);
+    final r = await s.refreshSubscription(src, parsed: p.fresh);
     if (!mounted) return;
     setState(() {
       _busy = false;

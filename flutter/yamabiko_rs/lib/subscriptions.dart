@@ -161,3 +161,39 @@ SubDiff diffSubNodes({
     removesActive: removedIds.contains(activeId),
   );
 }
+
+/// Reserve exact matches before matching changed nodes: reordering variants of
+/// the same endpoint must never steal each other's stable local IDs.
+List<NodeConfig> reconcileSubNodes(List<NodeConfig> old, List<NodeConfig> incoming) {
+  final seen = <String>{};
+  final fresh = [for (final n in incoming)
+    if (seen.add(NodeConfig.nodeKey(n))) NodeConfig.fromJson(n.toJson())!];
+  final assigned = <NodeConfig, String>{};
+  final available = [...old];
+  void match(String Function(NodeConfig) key, {bool unique = true}) {
+    for (final n in fresh.where((n) => !assigned.containsKey(n))) {
+      final candidates = available.where((o) => key(o) == key(n)).toList();
+      if (candidates.isEmpty || (unique &&
+          (candidates.length != 1 || fresh.where((x) => !assigned.containsKey(x) && key(x) == key(n)).length != 1))) {
+        continue;
+      }
+      final o = candidates.first;
+      assigned[n] = o.id;
+      available.remove(o);
+    }
+  }
+  match(NodeConfig.nodeKey, unique: false);
+  match((n) => jsonEncode([n.server, n.name]));
+  match((n) => n.server);
+  final used = {for (final n in old) n.id};
+  var serial = 0;
+  final stamp = DateTime.now().microsecondsSinceEpoch;
+  for (final n in fresh) {
+    var id = assigned[n];
+    if (id == null) {
+      do { id = 'sub-$stamp-${serial++}'; } while (!used.add(id));
+    }
+    n.id = id;
+  }
+  return fresh;
+}

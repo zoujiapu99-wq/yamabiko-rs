@@ -109,11 +109,14 @@ fn reset_stats() {
         &S_LOST, &S_REBUILT, &S_REPAIRED, &S_REPAIRS, &S_BW, &S_CC_MODE,
         &S_REPAIRS_LATE, &S_REPAIRS_OVER, &S_STRIPES, &S_STRIPE_PKTS,
         &S_RTT_P50_US, &S_RTT_P95_US, &S_SESSION_AGE_S, &S_SESSION_START,
-        &S_DIRECTS, &S_DIRECT_TX, &S_DIRECT_RX,
+        &S_DIRECTS, &S_DIRECT_TX, &S_DIRECT_RX, &S_RECONNECTS,
     ] {
         a.store(0, Ordering::Relaxed);
     }
     S_SESSION.store(0, Ordering::Relaxed);
+    S_FEC.store(true, Ordering::Relaxed);
+    if let Ok(mut g) = S_LOOK.lock() { *g = None; }
+    if let Ok(mut g) = S_DIAG_JSON.lock() { g.clear(); }
     S_UP.store(false, Ordering::Relaxed);
     if let Ok(mut g) = S_ERR.lock() {
         *g = None;
@@ -385,7 +388,7 @@ fn route_domestic(s: &str) -> Option<[u8; 2]> {
 /// Read the rules text for the core: inline `kind|value|action` lines plus
 /// any `@path` lines (the downloaded rule pack in the app's files dir).
 fn collect_rules(rules_text: &str) -> String {
-    let mut all = String::from(rules_text);
+    let mut all = rules_text.lines().map(|l| if l.trim().starts_with('@') { "" } else { l }).collect::<Vec<_>>().join("\n");
     for line in rules_text.lines() {
         if let Some(path) = line.trim().strip_prefix('@') {
             match std::fs::read_to_string(path) {
@@ -509,6 +512,7 @@ fn parse_tun_cfg(json: &str) -> Result<TunCfg, String> {
 
 #[derive(Clone)]
 struct LaneCfg {
+    fec: bool,
     name: String,
     server: String,
     password: String,
@@ -543,13 +547,13 @@ struct HotDone {
 
 struct HotUp {
     primary: Tunnel,
-    lanes: Vec<(String, Tunnel)>,
+    lanes: Vec<(String, Tunnel, bool)>,
 }
 
 fn parse_lanes(text: &str) -> Vec<LaneCfg> {
     let mut out = Vec::new();
     for line in text.lines() {
-        let mut it = line.splitn(5, '\u{1f}');
+        let mut it = line.split('\u{1f}');
         let (Some(name), Some(server), Some(password), Some(sni), Some(paths)) =
             (it.next(), it.next(), it.next(), it.next(), it.next())
         else {
@@ -559,6 +563,7 @@ fn parse_lanes(text: &str) -> Vec<LaneCfg> {
             continue;
         }
         out.push(LaneCfg {
+            fec: it.next() != Some("false"),
             name: name.trim().to_string(),
             server: server.trim().to_string(),
             password: password.to_string(),
@@ -650,7 +655,7 @@ fn connect_primary(
         let fs = bind_udp_for(fallback).map_err(|e| format!("TLS relay bind: {e}"))?;
         fs.connect(fallback)
             .map_err(|e| format!("TLS relay connect: {e}"))?;
-        return Tunnel::connect_cancellable(fs, psk, sni, Duration::from_secs(8), paths.max(1), cancelled);
+        return Tunnel::connect_cancellable(fs, psk, sni, Duration::from_secs(8), paths.max(1), cancelled).map(Tunnel::via_tls);
     }
     let mut target = server.to_string();
     let mut last_err = String::new();
@@ -680,7 +685,7 @@ fn connect_primary(
                                     Duration::from_secs(4),
                                     paths.max(1), cancelled,
                                 ) {
-                                    return Ok(t);
+                                    return Ok(t.via_tls());
                                 }
                             }
                         }
@@ -741,6 +746,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
     };
     // Lanes: additional nodes, each with its own session and stream relay.
     let mut lane_tunnels: Vec<Tunnel> = Vec::new();
+    let mut lane_fec = Vec::new();
     let mut lane_map: std::collections::HashMap<String, u8> = std::collections::HashMap::new();
     for cfg in parse_lanes(lanes_text) {
         if stop.load(Ordering::Acquire) { return; }
@@ -768,6 +774,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
                 ));
                 lane_map.insert(cfg.name.to_ascii_lowercase(), idx);
                 lane_tunnels.push(t);
+                lane_fec.push(cfg.fec);
             }
             Err(e) => log(&format!("lane {}: handshake: {e}", cfg.name)),
         }
@@ -775,7 +782,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
     if stop.load(Ordering::Acquire) { return; }
     S_SESSION.store(tunnel.session.id(), Ordering::Relaxed);
     S_SESSION_START.store(now_unix(), Ordering::Relaxed);
-    if let Ok(mut g) = S_LOOK.lock() { *g = Some(cfg.look.clone()); }
+    if let Ok(mut g) = S_LOOK.lock() { *g = Some(tunnel.transport().into()); }
     S_FEC.store(cfg.fec, Ordering::Relaxed);
     S_UP.store(true, Ordering::Relaxed);
     log(&format!(
@@ -801,7 +808,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
         ..StreamConfig::default()
     });
     let mut conns: Vec<Conn> = vec![make_conn(fec)];
-    for _ in 0..lane_tunnels.len() {
+    for fec in lane_fec {
         conns.push(make_conn(fec));
     }
     let mut token: u32 = {
@@ -1020,7 +1027,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
                                     || worker.stop.load(Ordering::Acquire),
                                 )
                                 .map_err(|e| format!("lane {}: {e}", lc.name))?;
-                                lanes.push((lc.name.clone(), t));
+                                lanes.push((lc.name.clone(), t, lc.fec));
                             }
                             Ok(HotUp { primary, lanes })
                         });
@@ -1091,11 +1098,11 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
 
                             if lanes_changed {
                                 lane_map.clear();
-                                for ((name, t), id) in up.lanes.into_iter().zip(slots.into_iter().skip(1)) {
+                                for ((name, t, fec), id) in up.lanes.into_iter().zip(slots.into_iter().skip(1)) {
                                     let idx = usize::from(id);
                                     lane_map.insert(name.to_ascii_lowercase(), id);
                                     lane_tunnels[idx - 1] = t;
-                                    conns[idx] = make_conn(done.cfg.fec);
+                                    conns[idx] = make_conn(fec);
                                     tokens[idx] = fresh_token.wrapping_add(u32::from(id) + 0x100);
                                 }
                             }
@@ -1114,7 +1121,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
                             S_SESSION_START.store(now_unix(), Ordering::Relaxed);
                             S_SESSION_AGE_S.store(0, Ordering::Relaxed);
                             S_FEC.store(done.cfg.fec, Ordering::Relaxed);
-                            if let Ok(mut g) = S_LOOK.lock() { *g = Some(done.cfg.look); }
+                            if let Ok(mut g) = S_LOOK.lock() { *g = Some(tunnel.transport().into()); }
                             S_UP.store(true, Ordering::Relaxed);
                             S_SWITCHING.store(false, Ordering::Relaxed);
                             if let Ok(mut g) = S_SWITCH_ERROR.lock() {
@@ -1390,7 +1397,10 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
             if lane_tunnels[li].is_dead() {
                 continue;
             }
-            if !lane_has_work(li, &fds) && conns.get(li + 1).map(|c| !c.has_work()).unwrap_or(true)
+            if !lane_has_work(li, &fds) && conns.get_mut(li + 1).map(|c| {
+                let now = StdInstant::now();
+                !c.needs_poll(now)
+            }).unwrap_or(true)
             {
                 continue;
             }
@@ -1518,7 +1528,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
             let (peak_buf, bp_events) = net.buffer_stats();
             let (lanes_active, lanes_retiring) = net.lane_counts();
             let rec = S_RECONNECTS.load(Ordering::Relaxed);
-            let direct_slots = S_DIRECTS.load(Ordering::Relaxed);
+            let direct_slots = tsubasa_core::direct::active();
             if let Ok(mut g) = S_DIAG_JSON.lock() {
                 *g = format!(
                     "{{\"peak_buf\":{},\"backpressure\":{},\"lanes_active\":{},\"lanes_retiring\":{},\"reconnects\":{},\"direct_slots\":{},\"tun_wait\":{}}}",
@@ -1715,7 +1725,7 @@ mod jni_api {
             .map(|s| s.into())
             .unwrap_or_default();
         let all = collect_rules(&rules_text);
-        let set = tsubasa_core::rules::RuleSet::parse(&all);
+        let set = tsubasa_core::rules::RuleSet::diagnose(&all);
         env.new_string(set.diagnostics_json())
             .map(|s| s.into_raw())
             .unwrap_or(std::ptr::null_mut())
@@ -2198,9 +2208,15 @@ mod tests {
             .unwrap()
             .push_str("[{\"id\":0,\"active\":true,\"tx_bytes\":123}]");
         S_SESSION.store(7, Ordering::Relaxed);
+        S_RECONNECTS.store(9, Ordering::Relaxed);
+        *S_DIAG_JSON.lock().unwrap() = "stale".into();
+        *S_LOOK.lock().unwrap() = Some("tls".into());
         reset_stats();
         assert!(S_PATHS_JSON.lock().unwrap().is_empty());
         assert_eq!(S_SESSION.load(Ordering::Relaxed), 0);
         assert!(!S_UP.load(Ordering::Relaxed));
+        assert_eq!(S_RECONNECTS.load(Ordering::Relaxed), 0);
+        assert!(S_DIAG_JSON.lock().unwrap().is_empty());
+        assert!(S_LOOK.lock().unwrap().is_none());
     }
 }
