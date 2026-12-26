@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/tsubasa-core", "crates/tsubasa-cli", "crates/yamabiko-android", "crates/yamabiko-ios"]
+members = ["crates/tsubasa-core", "crates/tsubasa-cli", "crates/yamabiko-android", "crates/yamabiko-ios", "crates/tsubasa-sim", "crates/yamabiko-desktop"]
 
 [workspace.package]
 version = "0.1.0"

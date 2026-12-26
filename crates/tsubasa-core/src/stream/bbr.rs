@@ -170,6 +170,10 @@ fn hypot(a: f64, b: f64) -> f64 {
 }
 
 impl Bbr {
+    pub(crate) fn seed_for_simulation(&mut self, seed: u64) {
+        self.rng = StdRng::seed_from_u64(seed);
+    }
+
     pub fn new(mss: usize) -> Self {
         let mut b = Bbr {
             mss,

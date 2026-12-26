@@ -417,6 +417,15 @@ pub struct Conn {
 }
 
 impl Conn {
+    /// In-memory regression harness constructor; production uses entropy and
+    /// real time through `new`. This seed affects BBR only, never session keys.
+    pub fn for_simulation(cfg: Config, now: Instant, seed: u64) -> Conn {
+        let mut c = Self::new(cfg);
+        c.last_recv = now;
+        c.cc.seed_for_simulation(seed);
+        c
+    }
+
     pub fn new(cfg: Config) -> Conn {
         let mut cfg = cfg;
         cfg.defaults();

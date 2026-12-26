@@ -19,6 +19,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'custom_rule_sets.dart';
 import 'subscriptions.dart';
 import 'lane_config.dart';
+import 'platform/desktop_support.dart';
 import 'feedback.dart';
 import 'theme.dart';
 import 'update.dart';
@@ -1329,6 +1330,7 @@ class AppState extends ChangeNotifier {
       _filesDir = d;
       return d;
     } catch (_) {
+      if (isDesktop) return _filesDir = await desktopFilesDir();
       return '';
     }
   }
@@ -2331,6 +2333,11 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> start() async {
+    if (isDesktop) {
+      lastError = '桌面工作台尚未接入系统 VPN 服务';
+      notifyListeners();
+      return;
+    }
     if (busy || connecting || running) return;
     speedMbps = null;
     speedTtfbMs = 0;

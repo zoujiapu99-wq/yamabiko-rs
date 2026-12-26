@@ -1,0 +1,8 @@
+[package]
+name = "yamabiko-desktop"
+version.workspace = true
+edition.workspace = true
+[lib]
+crate-type = ["cdylib", "rlib"]
+[dependencies]
+tsubasa-core = { path = "../tsubasa-core" }

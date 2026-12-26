@@ -1,0 +1,6 @@
+[package]
+name = "tsubasa-sim"
+version.workspace = true
+edition.workspace = true
+[dependencies]
+tsubasa-core = { path = "../tsubasa-core" }

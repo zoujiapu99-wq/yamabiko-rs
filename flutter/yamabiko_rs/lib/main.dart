@@ -10,6 +10,8 @@ import 'package:cupertino_ui/cupertino_ui.dart' show GlobalCupertinoLocalization
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'app_state.dart';
+import 'desktop/desktop_shell.dart';
+import 'platform/desktop_support.dart';
 import 'design.dart';
 import 'feedback.dart';
 import 'glass.dart';
@@ -156,7 +158,7 @@ class _YamabikoAppState extends State<YamabikoApp> with WidgetsBindingObserver {
             .copyWith(textScaler: TextScaler.linear(_typeSize)),
         child: child!,
       ),
-      home: const MainShell(),
+      home: isDesktop ? const DesktopShell() : const MainShell(),
     );
   }
 }

@@ -7,6 +7,12 @@ import 'dart:io' show Platform;
 import 'package:material_ui/material_ui.dart';
 
 import 'app_state.dart';
+import 'simulation_page.dart';
+import 'rule_trace_page.dart';
+import 'diagnostics_page.dart';
+import 'network_quality_page.dart';
+import 'topology_page.dart';
+import 'platform/desktop_support.dart';
 import 'backup.dart';
 import 'design_page.dart';
 import 'feedback_page.dart';
@@ -313,7 +319,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                         : '规则模式 · ${countryNameZh(s.domestic)}登记网段直连'),
                               onTap: () => _push(const SplitPage()),
                             ),
-                            _Entry(
+                            if (!isDesktop) _Entry(
                               icon: Icons.apps_outlined,
                               title: '分应用代理',
                               subtitle: _perAppLine(s),
@@ -403,6 +409,13 @@ class _SettingsPageState extends State<SettingsPage> {
                       ),
                     ),
                     const _SectionLabel('运行诊断'),
+                    AppCard(child: Column(children: [
+                      _Entry(icon: Icons.science_outlined, title: '网络模拟回归', subtitle: '真实 STREAM · 固定种子 · JSON 报告', onTap: () => _push(const SimulationPage())),
+                      _Entry(icon: Icons.rule, title: '规则命中解释', subtitle: '来源、行号、优先级及无效通道', onTap: () => _push(const RuleTracePage())),
+                      _Entry(icon: Icons.monitor_heart_outlined, title: '诊断报告与资源', subtitle: '脱敏预览与主动导出', onTap: () => _push(const DiagnosticsPage())),
+                      _Entry(icon: Icons.network_check, title: '网络质量', onTap: () => _push(const NetworkQualityPage())),
+                      _Entry(icon: Icons.account_tree_outlined, title: '连接拓扑', onTap: () => _push(const TopologyPage())),
+                    ])),
                     AppCard(
                       padding: const EdgeInsets.symmetric(vertical: 2),
                       child: Material(

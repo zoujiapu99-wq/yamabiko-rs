@@ -795,6 +795,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tsubasa-sim"
+version = "0.1.0"
+dependencies = [
+ "tsubasa-core",
+]
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1048,6 +1055,13 @@ dependencies = [
  "serde_json",
  "tsubasa-core",
  "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "yamabiko-desktop"
+version = "0.1.0"
+dependencies = [
+ "tsubasa-core",
 ]
 
 [[package]]

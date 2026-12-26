@@ -1627,6 +1627,14 @@ mod jni_api {
             .unwrap_or(std::ptr::null_mut())
     }
 
+    #[no_mangle]
+    pub extern "system" fn Java_dev_yamabiko_rust_RustTunnel_nativeSimulate(
+        env: JNIEnv, _class: JClass, preset: jint, seed: jint, fec: jboolean,
+    ) -> jstring {
+        let json = tsubasa_core::simulation::run_json(preset as usize, u64::from(seed as u32), fec != 0);
+        env.new_string(json).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+    }
+
     /// Rule diagnostics: duplicate and malformed lines in the rules text
     /// (with the same `collect_rules` expansion the core applies), for the
     /// rule editor's "为什么生效/重复规则" banner.

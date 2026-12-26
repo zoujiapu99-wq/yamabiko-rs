@@ -246,6 +246,12 @@ open class MainActivity : FlutterActivity() {
                         val th = call.argument<String>("host") ?: ""
                         background(result) { RustTunnel.nativeTryName(tr, th) }
                     }
+                    "simulate" -> {
+                        val preset = call.argument<Int>("preset") ?: 0
+                        val seed = call.argument<Number>("seed")?.toInt() ?: 42
+                        val fec = call.argument<Boolean>("fec") ?: true
+                        background(result) { RustTunnel.nativeSimulate(preset, seed, fec) }
+                    }
                     "rulesDiag" -> {
                         val tr = call.argument<String>("rules") ?: ""
                         background(result) { RustTunnel.nativeRulesDiag(tr) }
