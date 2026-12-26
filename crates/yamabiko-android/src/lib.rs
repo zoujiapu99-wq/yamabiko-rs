@@ -301,6 +301,34 @@ pub struct Session {
     join: Option<JoinHandle<()>>,
 }
 
+/// Start the shared Unix data plane. The caller retains the original TUN fd.
+pub fn start_session(fd: RawFd, cfg: TunCfg) -> std::io::Result<Session> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 { return Err(std::io::Error::last_os_error()); }
+    let tun = unsafe { OwnedFd::from_raw_fd(dup) };
+    let control = Arc::new(Control::default());
+    let worker = control.clone();
+    let join = std::thread::Builder::new().name("tun-engine".into()).spawn(move || {
+        let _guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+        if worker.stop.load(Ordering::Acquire) { return; }
+        reset_stats();
+        run_tun(tun.as_raw_fd(), &cfg, worker.clone());
+        if worker.stop.load(Ordering::Acquire) { reset_stats(); }
+    })?;
+    Ok(Session { control, join: Some(join) })
+}
+
+impl Session {
+    /// Join before the desktop owner removes routes and closes the interface.
+    pub fn stop(mut self) {
+        self.control.stop.store(true, Ordering::Release);
+        wake_engine();
+        if let Some(join) = self.join.take() { let _ = join.join(); }
+    }
+    pub fn is_finished(&self) -> bool { self.join.as_ref().is_none_or(|j| j.is_finished()) }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.control.stop.store(true, Ordering::Release);
@@ -502,6 +530,37 @@ fn bind_udp_for(target: &str) -> std::io::Result<UdpSocket> {
     }
 }
 
+fn tun_read(fd: RawFd, packet: &mut [u8]) -> isize {
+    #[cfg(target_os = "macos")]
+    {
+        let mut family = [0u8; 4];
+        let mut vectors = [
+            libc::iovec { iov_base: family.as_mut_ptr().cast(), iov_len: 4 },
+            libc::iovec { iov_base: packet.as_mut_ptr().cast(), iov_len: packet.len() },
+        ];
+        let n = unsafe { libc::readv(fd, vectors.as_mut_ptr(), 2) };
+        if n >= 4 { n - 4 } else if n >= 0 { 0 } else { n }
+    }
+    #[cfg(not(target_os = "macos"))]
+    unsafe { libc::read(fd, packet.as_mut_ptr().cast(), packet.len()) }
+}
+
+fn tun_write_packet(fd: RawFd, packet: &[u8]) -> isize {
+    #[cfg(target_os = "macos")]
+    {
+        let family = if packet.first().is_some_and(|b| b >> 4 == 6) { libc::AF_INET6 } else { libc::AF_INET };
+        let header = (family as u32).to_be_bytes();
+        let vectors = [
+            libc::iovec { iov_base: header.as_ptr() as *mut _, iov_len: 4 },
+            libc::iovec { iov_base: packet.as_ptr() as *mut _, iov_len: packet.len() },
+        ];
+        let n = unsafe { libc::writev(fd, vectors.as_ptr(), 2) };
+        if n >= 4 { n - 4 } else if n >= 0 { 0 } else { n }
+    }
+    #[cfg(not(target_os = "macos"))]
+    unsafe { libc::write(fd, packet.as_ptr().cast(), packet.len()) }
+}
+
 /// Queue a packet for the TUN when a non-blocking write is short or gets
 /// EAGAIN. A full queue drops the newest packet rather than growing without
 /// bound; once POLLOUT is reported, `flush_tun` drains in order.
@@ -510,7 +569,7 @@ fn tun_write(fd: RawFd, pending: &mut VecDeque<Vec<u8>>, data: &[u8]) {
         if pending.len() < 512 { pending.push_back(data.to_vec()); }
         return;
     }
-    let n = unsafe { libc::write(fd, data.as_ptr() as *const libc::c_void, data.len()) };
+    let n = tun_write_packet(fd, data);
     if n >= 0 && n as usize == data.len() {
         return;
     }
@@ -526,7 +585,7 @@ fn tun_write(fd: RawFd, pending: &mut VecDeque<Vec<u8>>, data: &[u8]) {
 
 fn flush_tun(fd: RawFd, pending: &mut VecDeque<Vec<u8>>) {
     while let Some(front) = pending.front() {
-        let n = unsafe { libc::write(fd, front.as_ptr() as *const libc::c_void, front.len()) };
+        let n = tun_write_packet(fd, front);
         if n > 0 {
             let done = n as usize;
             if done >= front.len() {
@@ -1165,9 +1224,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
             let mut batch = 0usize;
             let mut read_more = true;
             while read_more && batch < 128 {
-                let n = unsafe {
-                    libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
-                };
+                let n = tun_read(fd, &mut buf);
                 if n > 0 {
                     batch += 1;
                     tx_bytes += n as u64;
@@ -1573,23 +1630,10 @@ mod jni_api {
     use jni::JNIEnv;
 
     fn start(fd: jint, cfg: TunCfg) -> jlong {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        if cfg.server.trim().is_empty() || cfg.password.is_empty() { return 0; }
-        // Duplicate synchronously. Kotlin may close/reuse its fd immediately
-        // after nativeStop, while the worker is still leaving poll().
-        let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-        if dup < 0 { return 0; }
-        let tun = unsafe { OwnedFd::from_raw_fd(dup) };
-        let control = Arc::new(Control::default());
-        let worker = control.clone();
-        let Ok(join) = std::thread::Builder::new().name("tun-engine".into()).spawn(move || {
-            let _guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
-            if worker.stop.load(Ordering::Acquire) { return; }
-            reset_stats();
-            run_tun(tun.as_raw_fd(), &cfg, worker.clone());
-            if worker.stop.load(Ordering::Acquire) { reset_stats(); }
-        }) else { return 0 };
-        Box::into_raw(Box::new(Session { control, join: Some(join) })) as jlong
+        match start_session(fd, cfg) {
+            Ok(session) => Box::into_raw(Box::new(session)) as jlong,
+            Err(_) => 0,
+        }
     }
 
     // The service calls this and nativeStop on the same Android main looper.

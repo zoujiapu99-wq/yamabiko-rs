@@ -5,7 +5,7 @@ edition = "2021"
 
 [lib]
 name = "yamabiko_android"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 tsubasa-core = { path = "../tsubasa-core" }
