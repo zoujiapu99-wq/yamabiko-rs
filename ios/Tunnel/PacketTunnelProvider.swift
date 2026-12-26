@@ -63,7 +63,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         self.relay = r
         let fallback = r.localPort > 0 ? "127.0.0.1:\(r.localPort)" : ""
         self.note("relay local=\(r.localPort), starting core")
-        if ym_start_ex(server, password, sni, rules, Int32(paths), domestic, lanes, fallback) != 0 {
+        let config: [String: Any] = ["server": server, "password": password,
+          "sni": sni, "rules": rules, "paths": paths, "domestic": domestic,
+          "lanes": lanes, "fallback": fallback,
+          "fec": conf["fec"] as? Bool ?? !rules.contains("# yamabiko-fec:false")]
+        guard let data = try? JSONSerialization.data(withJSONObject: config),
+              let json = String(data: data, encoding: .utf8) else {
+          self.relay?.stop(); self.relay = nil
+          completionHandler(NSError(domain: "marmot", code: 2,
+            userInfo: [NSLocalizedDescriptionKey: "配置 JSON 编码失败"]))
+          return
+        }
+        if ym_start_json(json) != 0 {
           let why = String(cString: ym_error())
           self.note("start core failed: \(why)")
           self.upload("iOS tunnel start core failed: \(why)")

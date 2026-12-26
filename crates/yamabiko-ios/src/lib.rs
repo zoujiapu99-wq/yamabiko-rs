@@ -527,6 +527,22 @@ pub extern "C" fn ym_set_fec(on: i32) {
     FEC_ON.store(on != 0, Ordering::SeqCst);
 }
 
+/// Versioned JSON entry point shared with Android and desktop.
+#[no_mangle]
+pub extern "C" fn ym_start_json(json: *const c_char) -> i32 {
+    let cfg = match tsubasa_core::config::parse_tunnel_config(&cstr(json)) {
+        Ok(cfg) => cfg,
+        Err(error) => { set_err(error); return -1; }
+    };
+    let values = [cfg.server, cfg.password, cfg.sni,
+        format!("# yamabiko-fec:{}\n{}", cfg.fec, cfg.rules_text),
+        cfg.domestic, cfg.lanes_text, cfg.fallback];
+    let strings: Result<Vec<_>, _> = values.into_iter().map(CString::new).collect();
+    let Ok(s) = strings else { set_err("configuration contains NUL".into()); return -1; };
+    ym_start_ex(s[0].as_ptr(), s[1].as_ptr(), s[2].as_ptr(), s[3].as_ptr(),
+        cfg.paths as i32, s[4].as_ptr(), s[5].as_ptr(), s[6].as_ptr())
+}
+
 #[no_mangle]
 pub extern "C" fn ym_start(server: *const c_char, password: *const c_char, sni: *const c_char,
                            rules: *const c_char, paths: i32) -> i32 {

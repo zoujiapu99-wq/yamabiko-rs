@@ -100,6 +100,7 @@ class BackupException implements Exception {
 }
 
 class ConfigBackup {
+  static bool _restoring = false;
   static Future<String> exportJson({
     bool redact = false,
     bool includeRules = true,
@@ -343,11 +344,17 @@ class ConfigBackup {
   /// rules, appending the backup's nodes/rules that are not already present
   /// (same node key), instead of replacing everything.
   static Future<void> restoreJson(String source, {bool merge = false}) async {
-    if (merge) {
-      await _mergeRestore(source);
-      return;
+    if (_restoring) throw const BackupException('配置恢复正在进行');
+    _restoring = true;
+    try {
+      if (merge) {
+        await _mergeRestore(source);
+      } else {
+        await _fullRestore(source);
+      }
+    } finally {
+      _restoring = false;
     }
-    await _fullRestore(source);
   }
 
   /// Merge restore: combine the backup's nodes, rules and subscription
@@ -358,8 +365,7 @@ class ConfigBackup {
     final prefs = parsed.preferences;
     final sp = await SharedPreferences.getInstance();
     final before = <String, Object?>{for (final k in sp.getKeys()) k: sp.get(k)};
-    final created = <File>[];
-    final touched = <String>{};
+    final merged = Map<String, Object?>.from(before);
     try {
       // Nodes: append backup nodes not already present (by key).
       final current = _decodeNodes(before['nodes']);
@@ -375,8 +381,7 @@ class ConfigBackup {
           return n.id;
         });
       }
-      touched.add('nodes');
-      await _setPreference(sp, 'nodes', jsonEncode([for (final n in current) n.toJson()]));
+      merged['nodes'] = jsonEncode([for (final n in current) n.toJson()]);
 
       // Name rules: append rules with the same (kind, value) not present.
       final curRules = _decodeMaps(before['name_rules']);
@@ -385,8 +390,7 @@ class ConfigBackup {
       for (final r in inRules) {
         if (ruleSeen.add('${r['kind']}|${r['value']}|${r['verdict']}')) curRules.add(r);
       }
-      touched.add('name_rules');
-      await _setPreference(sp, 'name_rules', jsonEncode(curRules));
+      merged['name_rules'] = jsonEncode(curRules);
 
       // Subscription sources: append sources with an unseen URL.
       final curSubs = _decodeMaps(before['sub_sources']);
@@ -405,33 +409,21 @@ class ConfigBackup {
         }
         curSubs.add(x);
       }
-      touched.add('sub_sources');
-      await _setPreference(sp, 'sub_sources', jsonEncode(curSubs));
+      merged['sub_sources'] = jsonEncode(curSubs);
 
-      // Files: add files from the backup that don't exist yet (never overwrite).
       final dir = await AppState.instance.appFilesDir();
-      if (dir.isNotEmpty) {
-        final root = Directory(dir);
-        for (final e in parsed.files.entries) {
-          final f = File('${root.path}${Platform.pathSeparator}${e.key.replaceAll('/', Platform.pathSeparator)}');
-          if (!await f.exists()) {
-            await f.parent.create(recursive: true);
-            await f.create(exclusive: true);
-            created.add(f);
-            await f.writeAsBytes(base64Decode(e.value), flush: true);
-          }
-        }
+      if (dir.isEmpty) throw const BackupException('无法访问应用规则目录');
+      final files = await _readFiles(Directory(dir));
+      for (final entry in parsed.files.entries) {
+        files.putIfAbsent(entry.key, () => entry.value);
       }
-      await AppState.instance.load();
-      await _recordRestore(true, 'merge', '');
-    } catch (error) {
-      final failures = <String>[];
-      for (final file in created.reversed) {
-        await _undo(failures, file.path, () async { await file.delete(); });
-      }
-      await _rollbackPreferences(sp, before, touched, failures);
-      await _undo(failures, '加载配置', () async { await AppState.instance.load(); });
-      await _reportFailure('merge', error, failures);
+      await _fullRestore(jsonEncode({
+        'format': _format, 'version': _version,
+        'createdAt': parsed.createdAt, 'appVersion': parsed.appVersion,
+        'data': {'preferences': merged, 'files': files},
+      }), mode: 'merge');
+    } on BackupException {
+      rethrow;
     }
   }
 
@@ -470,7 +462,7 @@ class ConfigBackup {
     return cand;
   }
 
-  static Future<void> _fullRestore(String source) async {
+  static Future<void> _fullRestore(String source, {String mode = 'full'}) async {
     final parsed = _parse(
       source,
     ); // Validate everything before touching live data.
@@ -478,11 +470,12 @@ class ConfigBackup {
     final dirPath = await AppState.instance.appFilesDir();
     if (dirPath.isEmpty) throw const BackupException('无法访问应用规则目录');
     _rewriteCustomRulePaths(parsed.preferences, parsed.files.keys, dirPath);
+    _validateReferences(parsed.preferences);
     final root = Directory(dirPath);
     final beforePrefs = <String, Object?>{
       for (final key in sp.getKeys()) key: sp.get(key),
     };
-    final beforeFiles = await _readFiles(root);
+    final hadRoot = await root.exists();
     final stage = Directory(
       '$dirPath.backup-stage-${DateTime.now().microsecondsSinceEpoch}',
     );
@@ -525,6 +518,7 @@ class ConfigBackup {
         }
       }
       for (final entry in newPrefs.entries) {
+        if (jsonEncode(beforePrefs[entry.key]) == jsonEncode(entry.value)) continue;
         touched.add(entry.key);
         await _setPreference(sp, entry.key, entry.value);
       }
@@ -532,7 +526,7 @@ class ConfigBackup {
       await Design.instance.load();
       await AppState.instance.load();
       state = _RestoreState.committed;
-      await _recordRestore(true, 'full', '');
+      await _recordRestore(true, mode, '');
     } catch (error) {
       final failures = <String>[];
       await _undo(failures, '规则目录', () async {
@@ -549,18 +543,8 @@ class ConfigBackup {
             if (await root.exists()) await root.delete(recursive: true);
             if (await rollback.exists()) {
               await rollback.rename(root.path);
-            } else if (!await root.exists()) {
-              // There was no old tree to move (fresh install): the new
-              // tree is removed, and the captured tree is rebuilt only
-              // because the root does not exist — safe now.
-              if (beforeFiles.isNotEmpty) {
-                await root.create(recursive: true);
-                for (final e in beforeFiles.entries) {
-                  final f = File('${root.path}${Platform.pathSeparator}${e.key}');
-                  await f.parent.create(recursive: true);
-                  await f.writeAsBytes(base64Decode(e.value), flush: true);
-                }
-              }
+            } else if (hadRoot) {
+              throw const BackupException('原配置回滚目录缺失');
             }
             break;
         }
@@ -568,7 +552,7 @@ class ConfigBackup {
       await _rollbackPreferences(sp, beforePrefs, touched, failures);
       await _undo(failures, '加载主题', () async { await Design.instance.load(); });
       await _undo(failures, '加载配置', () async { await AppState.instance.load(); });
-      await _reportFailure('full', error, failures);
+      await _reportFailure(mode, error, failures);
     } finally {
       for (final dir in [stage, if (state == _RestoreState.committed) rollback]) {
         try {
@@ -576,6 +560,36 @@ class ConfigBackup {
         } on FileSystemException {
           // Cleanup is independent of the restore outcome.
         }
+      }
+    }
+  }
+
+  static void _validateReferences(Map<String, Object?> prefs) {
+    final nodes = _decodeNodes(prefs['nodes']);
+    final ids = <String>{};
+    for (final node in nodes) {
+      if (node.id.isEmpty || !ids.add(node.id)) {
+        throw const BackupException('节点 ID 为空或重复');
+      }
+    }
+    final raw = prefs['lanes'];
+    final lanes = raw is String && raw.isNotEmpty
+        ? normalizeLanes(jsonDecode(raw) as Map)
+        : <String, String>{};
+    if (lanes.values.any((id) => !ids.contains(id))) {
+      throw const BackupException('通道引用的节点不存在');
+    }
+    for (final source in _decodeMaps(prefs['sub_sources'])) {
+      final refs = source['nodeIds'];
+      if (refs is List && refs.any((id) => !ids.contains(id))) {
+        throw const BackupException('订阅源引用的节点不存在');
+      }
+    }
+    for (final rule in _decodeMaps(prefs['name_rules'])) {
+      final action = '${rule['verdict']}'.toLowerCase();
+      if (!const {'direct', 'proxy', 'tunnel', 'block'}.contains(action) &&
+          !lanes.containsKey(action)) {
+        throw const BackupException('规则引用的通道不存在');
       }
     }
   }
