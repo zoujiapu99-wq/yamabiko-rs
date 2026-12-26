@@ -17,6 +17,9 @@ use tsubasa_core::tunnel::Tunnel;
 mod fetch;
 
 // The service's counters, readable from Kotlin at any time (nativeStats).
+static STATS_REQUESTED: AtomicBool = AtomicBool::new(true);
+static WAKE: std::sync::OnceLock<tsubasa_core::engine::EventWake> = std::sync::OnceLock::new();
+fn wake_engine() { if let Some(wake) = WAKE.get() { wake.signal(); } }
 static S_UP: AtomicBool = AtomicBool::new(false);
 /// What the live tunnel is actually doing: "quic" (direct UDP look) or
 /// "tls" (local TLS relay fallback), plus whether FEC repair generation is
@@ -177,6 +180,8 @@ fn json_escape(s: &str) -> String {
 }
 
 pub fn stats_json() -> String {
+    STATS_REQUESTED.store(true, Ordering::Release);
+    wake_engine();
     let paths = S_PATHS_JSON.lock().map(|g| g.clone()).unwrap_or_default();
     let paths = if paths.is_empty() { "[]".to_string() } else { paths };
     let hops = S_HOPS_JSON.lock().map(|g| g.clone()).unwrap_or_default();
@@ -299,6 +304,7 @@ pub struct Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.control.stop.store(true, Ordering::Release);
+        wake_engine();
         if let Some(join) = self.join.take() {
             let _ = std::thread::Builder::new().name("tun-stop".into()).spawn(move || {
                 let _ = join.join();
@@ -798,6 +804,15 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
     let mut fetch_job: Option<fetch::FetchDrive> = None;
     let mut tun_pending: VecDeque<Vec<u8>> = VecDeque::new();
     let mut lanes_now = lanes_text.to_string();
+    if WAKE.get().is_none() {
+        match tsubasa_core::engine::EventWake::new() {
+            Ok(wake) => { let _ = WAKE.set(wake); }
+            Err(error) => { set_err(format!("event socket: {error}")); return; }
+        }
+    }
+    let wake = WAKE.get().unwrap();
+    tsubasa_core::engine::set_notifier(Arc::new(wake_engine));
+    let mut timers = tsubasa_core::engine::TimerQueue::default();
     let mut fds: Vec<libc::pollfd> = Vec::new();
     let mut lane_fd_ranges = Vec::new();
     let mut primary_relay = fallback.to_owned();
@@ -814,7 +829,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
     let nonblock = flags >= 0
         && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == 0;
     let mut last_report = StdInstant::now();
-    let mut last_paths_at = StdInstant::now() - Duration::from_secs(10);
+    STATS_REQUESTED.store(true, Ordering::Release);
     let mut in_pkts = 0u64;
     let mut out_pkts = 0u64;
     let mut v6_skipped = 0u64;
@@ -948,6 +963,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
                             Ok(HotUp { primary, lanes })
                         });
                         let _ = tx.send(HotDone { cfg: work, result });
+                        wake_engine();
                     });
             }
         }
@@ -1081,29 +1097,18 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
                 }
             }
         }
-        let mut wait_ms = if net.flows() > 0 || fetch_job.is_some() || dns_desk.has_pending() {
-            10
-        } else {
-            1000
-        };
-        if tunnel.reconnecting() {
-            wait_ms = wait_ms.min(100);
-        }
-        if S_SWITCHING.load(Ordering::Relaxed) {
-            // A hot switch handshakes on a worker thread; wake promptly so
-            // the finished switch is picked up without waiting a full idle
-            // sleep (the old loop took up to 1 s to notice).
-            wait_ms = wait_ms.min(50);
-        }
-        // Wake for the stream layer's next timer instead of rounding up to a
-        // fixed 10 ms tick; this trims retransmit and pacing latency.
         let dl_now = StdInstant::now();
-        for c in conns.iter_mut() {
-            if let Some(dl) = c.next_deadline(dl_now) {
-                let due = dl.saturating_duration_since(dl_now).as_millis().min(1000) as i32;
-                wait_ms = wait_ms.min(due.max(1));
-            }
+        timers.clear();
+        for c in &mut conns { timers.schedule(c.next_deadline(dl_now)); }
+        timers.schedule(tunnel.next_deadline());
+        for lane in &lane_tunnels { timers.schedule(lane.next_deadline()); }
+        timers.schedule(net.next_deadline(dl_now));
+        if let Some(job) = &fetch_job { timers.schedule(Some(job.next_deadline())); }
+        if let Some(entry) = draining.front() {
+            timers.schedule(Some(entry.2 + Duration::from_secs(120)));
         }
+        if STATS_REQUESTED.load(Ordering::Acquire) { timers.schedule(Some(dl_now)); }
+        let wait_ms = timers.timeout(dl_now).as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
         fds.clear();
         let mut tun_events = libc::POLLIN;
         if !tun_pending.is_empty() {
@@ -1115,8 +1120,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
             revents: 0,
         });
         // Per-pollfd index ranges: [1, main_fds]), then each lane's range.
-        // A hot switch pings at most 10 ms; this round's fail stays a 10 ms
-        // stall instead of waiting the full 1000 ms idle tick.
+        // Worker completion and control changes wake the same poll set.
         let main_paths = tunnel.raw_fds();
         let main_fd_end = fds.len() + main_paths.len();
         for sfd in main_paths {
@@ -1142,10 +1146,13 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
             }
             lane_fd_ranges.push((start, fds.len()));
         }
+        fds.push(libc::pollfd { fd: wake.raw_fd(), events: libc::POLLIN, revents: 0 });
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait_ms) };
+        let poll_error = (rc < 0).then(std::io::Error::last_os_error);
+        wake.drain();
         if stop.load(Ordering::Acquire) { break; }
-        if rc < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+        if let Some(error) = poll_error {
+            if error.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
             break;
@@ -1406,13 +1413,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
         S_SFRX_BYTES.store(sfrx_bytes, Ordering::Relaxed);
         S_RAW_TX_BYTES.store(raw_tx_bytes, Ordering::Relaxed);
         S_RAW_RX_BYTES.store(raw_rx_bytes, Ordering::Relaxed);
-        let json_ms = if S_FOREGROUND.load(std::sync::atomic::Ordering::Relaxed) {
-            500
-        } else {
-            2000
-        };
-        if last_paths_at.elapsed() >= Duration::from_millis(json_ms) {
-            last_paths_at = StdInstant::now();
+        if STATS_REQUESTED.swap(false, Ordering::AcqRel) {
             if let Ok(mut g) = S_PATHS_JSON.lock() {
                 *g = tunnel.paths_json();
             }
@@ -1486,8 +1487,18 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
             let m = match st.mode { "drain" => 1, "probeBW" => 2, "probeRTT" => 3, _ => 0 };
             S_CC_MODE.store(m, Ordering::Relaxed);
         }
-        for t in lane_tunnels.iter_mut() {
-            t.idle_tick(Duration::from_millis(0));
+        for (i, t) in lane_tunnels.iter_mut().enumerate() {
+            if t.is_dead() { continue; }
+            if t.needs_reconnect() && !t.reconnecting() {
+                if let Err(error) = t.reconnect_split() { log(&format!("lane reconnect: {error}")); }
+            }
+            if let Some(result) = t.poll_reconnect() {
+                match result {
+                    Ok(()) => conns[i + 1].ping(),
+                    Err(error) => log(&format!("lane reconnect: {error}")),
+                }
+            }
+            t.idle_tick(Duration::ZERO);
         }
         if tunnel.needs_reconnect() && !tunnel.reconnecting() {
             let quiet = tunnel.quiet_for();
@@ -1548,6 +1559,7 @@ fn queue_hot(control: &Control, cfg: TunCfg) {
         control.release(superseded.fallback);
     }
     S_SWITCHING.store(true, Ordering::Relaxed);
+    wake_engine();
     if let Ok(mut g) = S_SWITCH_ERROR.lock() {
         *g = None;
     }
@@ -1929,6 +1941,7 @@ mod jni_api {
         let t: String = env.get_string(&text).map(|s| s.into()).unwrap_or_default();
         if let Ok(mut g) = super::S_OWNERS_UPDATE.lock() {
             *g = Some(t);
+            wake_engine();
         }
     }
 

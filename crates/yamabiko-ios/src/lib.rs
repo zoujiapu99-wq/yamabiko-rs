@@ -450,8 +450,17 @@ fn run_engine(server: String, password: String, sni: String, rules_text: String,
             if let Ok(mut g) = apps_json().lock() { *g = net.apps_json(); }
         }
         tunnel.idle_tick(Duration::from_millis(0));
-        for t in lane_tunnels.iter_mut() {
-            t.idle_tick(Duration::from_millis(0));
+        for (i, t) in lane_tunnels.iter_mut().enumerate() {
+            if t.needs_reconnect() && !t.reconnecting() {
+                if let Err(error) = t.reconnect_split() { log(&format!("lane reconnect: {error}")); }
+            }
+            if let Some(result) = t.poll_reconnect() {
+                match result {
+                    Ok(()) => conns[i + 1].ping(),
+                    Err(error) => log(&format!("lane reconnect: {error}")),
+                }
+            }
+            t.idle_tick(Duration::ZERO);
         }
         if tunnel.needs_reconnect() && !tunnel.reconnecting() {
             match tunnel.reconnect_split() {

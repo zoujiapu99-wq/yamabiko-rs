@@ -721,7 +721,8 @@ impl Tunnel {
     /// heard.
     pub fn needs_reconnect(&self) -> bool {
         self.last_out > self.last_heard
-            && self.last_heard.elapsed() > Duration::from_secs(8)
+            && self.last_heard.elapsed() >= Duration::from_secs(8)
+            && self.reconnect_started.elapsed() >= Duration::from_secs(1)
     }
 
     /// Make a fresh session to the same server, keeping the stream layer's
@@ -757,6 +758,8 @@ impl Tunnel {
         if self.reconnect_rx.is_some() {
             return Ok(()); // already in flight
         }
+        // Failed socket creation also consumes the retry interval.
+        self.reconnect_started = Instant::now();
         let peer = self
             .socks
             .iter()
@@ -779,7 +782,6 @@ impl Tunnel {
                 crate::engine::notify();
             });
         self.reconnect_rx = Some(rx);
-        self.reconnect_started = Instant::now();
         Ok(())
     }
 
@@ -902,7 +904,12 @@ impl Tunnel {
         if self.dead_flag {
             return None;
         }
-        Some(self.last_out + Duration::from_secs(15))
+        let keepalive = self.last_out + Duration::from_secs(15);
+        if !self.reconnecting() && self.last_out > self.last_heard {
+            let reconnect = (self.last_heard + Duration::from_secs(8))
+                .max(self.reconnect_started + Duration::from_secs(1));
+            Some(keepalive.min(reconnect))
+        } else { Some(keepalive) }
     }
 
     pub fn idle_tick(&mut self, _wait: Duration) {
@@ -1435,6 +1442,20 @@ pub fn ipv4_len(ip: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_reconnect_is_rate_limited() {
+        let now = std::time::Instant::now();
+        let mut tunnel = super::Tunnel::dead();
+        tunnel.dead_flag = false;
+        tunnel.last_heard = now - std::time::Duration::from_secs(10);
+        tunnel.last_out = now - std::time::Duration::from_secs(1);
+        tunnel.reconnect_started = now - std::time::Duration::from_secs(2);
+        assert!(tunnel.needs_reconnect());
+        assert!(tunnel.reconnect_split().is_err());
+        assert!(!tunnel.needs_reconnect());
+        assert!(tunnel.next_deadline().unwrap() > now);
+    }
+
     use super::*;
     fn socket() -> Option<UdpSocket> {
         Some(UdpSocket::bind("127.0.0.1:0").unwrap())

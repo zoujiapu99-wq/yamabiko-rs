@@ -334,6 +334,7 @@ pub struct Conn {
     srtt: Duration,
     rttvar: Duration,
     latest_rtt: Duration,
+    rtt_reset_due: Option<Instant>,
     rtt_hist: RttHist,
     min_rtt: Duration,
     pto_count: i32,
@@ -443,6 +444,7 @@ impl Conn {
             srtt: Duration::ZERO,
             rttvar: Duration::ZERO,
             latest_rtt: Duration::ZERO,
+            rtt_reset_due: None,
             rtt_hist: RttHist::new(),
             min_rtt: Duration::ZERO,
             pto_count: 0,
@@ -542,6 +544,15 @@ impl Conn {
 
     /// The timers the loop runs each turn.
     pub fn on_timers(&mut self, now: Instant) {
+        if self.rtt_reset_due.is_some_and(|due| now >= due) {
+            self.rtt_reset_due = None;
+            self.srtt = Duration::ZERO;
+            self.rttvar = Duration::ZERO;
+            self.latest_rtt = Duration::ZERO;
+            self.min_rtt = Duration::ZERO;
+            self.cc.min_rtt = Duration::ZERO;
+        }
+        self.cr_check(now);
         if let Some(idle) = self.cfg.idle_timeout {
             if !idle.is_zero() && now.saturating_duration_since(self.last_recv) > idle {
                 self.close();
@@ -590,14 +601,10 @@ impl Conn {
         if self.closed {
             return None;
         }
-        let mut next = ia(now, Duration::from_secs(3600));
-        let mut consider = |t: Option<Instant>| {
-            if let Some(t) = t {
-                if t < next {
-                    next = t;
-                }
-            }
-        };
+        let mut timers = crate::engine::TimerQueue::default();
+        let mut consider = |t| timers.schedule(t);
+        consider(self.rtt_reset_due);
+        if self.cr.state == CrState::Unvalidated { consider(self.cr.until); }
         consider(self.ack_due);
         consider(self.arr.settle_due());
         if let Some(idle) = self.cfg.idle_timeout {
@@ -617,9 +624,9 @@ impl Conn {
         }
         let mp = self.cfg.max_packet;
         if self.want_send() && self.window_open(mp) {
-            consider(self.next_send.map(|t| ib(t, PACING_QUANTUM)));
+            consider(Some(self.next_send.map_or(now, |t| ib(t, PACING_QUANTUM))));
         }
-        let mut d = next.saturating_duration_since(now);
+        let mut d = timers.next_deadline()?.saturating_duration_since(now);
         if mp < MIN_PACKET_BYTES && d < NO_PACKET_POLL {
             d = NO_PACKET_POLL;
         }
@@ -1241,7 +1248,8 @@ impl Conn {
         }
     }
 
-    fn update_rtt(&mut self, sample: Duration, ack_delay: Duration) {
+    fn update_rtt(&mut self, sample: Duration, ack_delay: Duration, now: Instant) {
+        self.rtt_reset_due = Some(now + Duration::from_secs(120));
         if sample.is_zero() {
             return;
         }
@@ -2727,7 +2735,7 @@ impl Conn {
                     // Shorter than the clock can tell: a round trip all the same.
                     sample = Duration::from_micros(1);
                 }
-                self.update_rtt(sample, Duration::from_micros(t.delay));
+                self.update_rtt(sample, Duration::from_micros(t.delay), now);
                 self.cr_rtt(sample);
                 rs.rtt = self.latest_rtt;
                 let (p_delivered, p_app_limited, p_first_sent, p_delivered_at) = {
@@ -3350,4 +3358,37 @@ mod tests {
         assert!(c.needs_poll(now));
     }
 
+}
+
+#[cfg(test)]
+mod deadline_regression_tests {
+    use super::*;
+    #[test]
+    fn queued_ping_does_not_wait_for_an_unrelated_timer() {
+        let now = Instant::now();
+        let mut c = Conn::new(Config { idle_timeout: None, keepalive: None, ..Config::default() });
+        assert!(c.next_deadline(now).is_none());
+        c.ping();
+        assert_eq!(c.next_deadline(now), Some(now));
+    }
+
+    #[test]
+    fn fec_ack_and_rtt_reset_share_the_deadline_queue() {
+        let now = Instant::now();
+        let mut c = Conn::new(Config { idle_timeout: None, keepalive: None, ..Config::default() });
+        c.ack_due = Some(now + Duration::from_millis(2));
+        c.quiet_due = Some(now + Duration::from_millis(5));
+        c.rtt_reset_due = Some(now + Duration::from_secs(120));
+        assert_eq!(c.next_deadline(now), c.ack_due);
+        c.ack_due = None;
+        assert_eq!(c.next_deadline(now), c.quiet_due);
+        c.quiet_due = None;
+        c.srtt = Duration::from_millis(40);
+        assert_eq!(c.next_deadline(now), c.rtt_reset_due);
+        c.on_timers(now + Duration::from_secs(120));
+        assert_eq!(c.srtt, Duration::ZERO);
+        assert!(c.rtt_reset_due.is_none());
+        c.close();
+        assert!(c.next_deadline(now).is_none());
+    }
 }

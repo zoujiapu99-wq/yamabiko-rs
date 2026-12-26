@@ -22,6 +22,11 @@ mod wake {
 
         /// A full socket already means readable: coalesced wakeups are safe.
         pub fn signal(&self) { let _ = self.writer.send(&[1]); }
+        pub fn raw_fd(&self) -> RawFd { self.reader.as_raw_fd() }
+        pub fn drain(&self) {
+            let mut buf = [0; 256];
+            while self.reader.recv(&mut buf).is_ok() {}
+        }
 
         pub fn wait(&self, sockets: impl IntoIterator<Item = RawFd>, timeout: Duration,
                     scratch: &mut Vec<libc::pollfd>) -> io::Result<()> {
