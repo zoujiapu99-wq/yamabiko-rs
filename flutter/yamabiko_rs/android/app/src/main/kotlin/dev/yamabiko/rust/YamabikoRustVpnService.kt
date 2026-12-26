@@ -19,6 +19,12 @@ class YamabikoRustVpnService : VpnService() {
     private var ownerGen: Int = 0
     private val ownerNames = HashMap<Int, String>()
     private var relay: LocalTlsRelay? = null
+    /** What the live TUN was built with. MTU / address are VpnService.Builder
+     *  parameters: a hot switch that changes them has to rebuild the system
+     *  VPN interface (re-establish), not just reconnect the tunnel. */
+    private var curMtu: Int = 1380
+    private var curTunAddr: String = ""
+    private var lastStart: Intent? = null
     private val retiredRelays = ArrayList<LocalTlsRelay>()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -125,6 +131,8 @@ class YamabikoRustVpnService : VpnService() {
             return START_NOT_STICKY
         }
         tun = pfd
+        curMtu = mtu
+        curTunAddr = tunCidr
         val fallback = startRelay(server)
         handle = RustTunnel.startJson(
             pfd.fd, server, password, sni, split, tunAddr.trim(), domestic, paths, rules, fallback, lanes,
@@ -142,13 +150,104 @@ class YamabikoRustVpnService : VpnService() {
         return START_STICKY
     }
 
+
+    /** Rebuild the VpnService interface with new MTU/address, then restart
+     *  the core on the new fd. This is the only way to change MTU or TUN
+     *  addresses: the system VPN interface is immutable after establish().
+     *  Returns true when the interface was rebuilt and the core restarted. */
+    private fun rebuildInterface(intent: Intent): Boolean {
+        val mtu = (intent.getIntExtra("mtu", 1380)).coerceIn(576, 1500)
+        val tunAddr = (intent.getStringExtra("tunAddr") ?: "").trim()
+        if (mtu == curMtu && tunAddr == curTunAddr) return false
+        Log.i(TAG, "tun params changed mtu $curMtu->$mtu addr '$curTunAddr'->'$tunAddr', rebuilding interface")
+        // tear the core down first: it owns the old fd
+        if (handle != 0L) {
+            RustTunnel.nativeStop(handle)
+            handle = 0L
+        }
+        try { tun?.close() } catch (_: Exception) {}
+        tun = null
+        relay?.close()
+        relay = null
+        val server = intent.getStringExtra("server") ?: ""
+        val password = intent.getStringExtra("password") ?: ""
+        val sni = intent.getStringExtra("sni") ?: "www.cloudflare.com"
+        val perAppMode = intent.getStringExtra("perAppMode") ?: "off"
+        val perApp = intent.getStringArrayListExtra("perApp") ?: arrayListOf()
+        val split = intent.getStringExtra("split") ?: "rule"
+        val domestic = intent.getStringExtra("domestic") ?: "cn"
+        val paths = intent.getIntExtra("paths", 1)
+        val rules = intent.getStringExtra("rules") ?: ""
+        val lanes = intent.getStringExtra("lanes") ?: ""
+        val fec = intent.getBooleanExtra("fec", true)
+        val look = intent.getStringExtra("look") ?: "quic"
+        val transport = intent.getStringExtra("transport") ?: "auto"
+        if (server.isEmpty() || password.isEmpty()) return false
+        val builder = Builder()
+            .setSession("Marmot Rust")
+            .setMtu(mtu)
+        var added4 = false
+        var added6 = false
+        for (part in tunAddr.split(",").map { it.trim() }.filter { it.isNotEmpty() }) {
+            val slash = part.indexOf("/")
+            val host = (if (slash >= 0) part.substring(0, slash) else part).trim()
+            if (host.isEmpty()) continue
+            val v6 = host.contains(":")
+            val bits = (if (slash >= 0) part.substring(slash + 1).trim().toIntOrNull() else null)
+                ?.coerceIn(0, if (v6) 128 else 32) ?: (if (v6) 64 else 24)
+            try {
+                builder.addAddress(host, bits)
+                if (v6) added6 = true else added4 = true
+            } catch (e: Exception) {
+                Log.e(TAG, "addAddress($part): $e")
+            }
+        }
+        if (!added4) builder.addAddress("10.9.0.2", 24)
+        builder.addRoute("0.0.0.0", 0).addDnsServer("1.1.1.1").setBlocking(true)
+        if (added6) builder.addRoute("::", 0)
+        if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false)
+        val allowed = perApp.filter { it.isNotEmpty() && it != packageName }
+        if (perAppMode == "allow" && allowed.isNotEmpty()) {
+            for (p in allowed) { try { builder.addAllowedApplication(p) } catch (_: Exception) {} }
+        } else {
+            try { builder.addDisallowedApplication(packageName) } catch (_: Exception) {}
+            if (perAppMode == "block") {
+                for (p in perApp) {
+                    if (p.isEmpty() || p == packageName) continue
+                    try { builder.addDisallowedApplication(p) } catch (_: Exception) {}
+                }
+            }
+        }
+        val pfd = try { builder.establish() } catch (e: Exception) { Log.e(TAG, "establish: $e"); null }
+        if (pfd == null) {
+            Log.e(TAG, "rebuildInterface: establish null")
+            return false
+        }
+        tun = pfd
+        curMtu = mtu
+        curTunAddr = tunAddr
+        val fallback = startRelay(server)
+        handle = RustTunnel.startJson(
+            pfd.fd, server, password, sni, split, tunAddr, domestic, paths, rules, fallback, lanes,
+            mtu, fec, look, transport
+        )
+        if (handle == 0L) {
+            stopTunnel()
+            return false
+        }
+        isUp = true
+        startOwnerLoop()
+        VpnTileService.refresh(this)
+        Log.i(TAG, "interface rebuilt mtu=$mtu handle=$handle")
+        return true
+    }
+
     /** Reconnect the core on the same TUN while the VpnService (and the
      *  system VPN interface) stays up. Existing TCP streams are reset by the
      *  new session; new flows use the new server/settings without a VPN
      *  permission round-trip. */
     private fun switchTunnel(intent: Intent): Int {
-        val pfd = tun
-        if (handle == 0L || pfd == null) return START_NOT_STICKY
+        if (handle == 0L || tun == null) return START_NOT_STICKY
         val server = intent.getStringExtra("server") ?: ""
         val password = intent.getStringExtra("password") ?: ""
         val sni = intent.getStringExtra("sni") ?: "www.cloudflare.com"
@@ -163,6 +262,12 @@ class YamabikoRustVpnService : VpnService() {
         val look = intent.getStringExtra("look") ?: "quic"
         val transport = intent.getStringExtra("transport") ?: "auto"
         if (server.isEmpty() || password.isEmpty()) return START_NOT_STICKY
+        // MTU and TUN address are VpnService.Builder parameters: hot-switching
+        // the tunnel alone cannot change them (the UI showed B while running
+        // A's MTU). Rebuild the interface when either differs.
+        if (rebuildInterface(intent)) return START_STICKY
+        val pfd = tun ?: return START_NOT_STICKY
+        if (handle == 0L) return START_NOT_STICKY
         Log.i(TAG, "switching tunnel on fd=${pfd.fd} server=$server")
         val fallback = startRelay(server, keepOld = true)
         val accepted = RustTunnel.hotSwitchJson(

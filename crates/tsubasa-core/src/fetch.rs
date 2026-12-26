@@ -140,6 +140,19 @@ pub struct FetchDrive {
     content_len: Option<u64>,
     ttfb_ms: u64,
     body_bytes: u64,
+    /// Chunked transfer decoding: the raw bytes on the wire carry chunk
+    /// size lines and CRLFs; counting those as payload made an HTTP test
+    /// read a few percent fast. We keep a small state machine so
+    /// `body_bytes` is payload only, and `wire_bytes` is what went over
+    /// the tunnel (this is what the user pays for and what the cap uses).
+    chunked: bool,
+    /// Feed state for chunk framing: 0 = reading size line, 1 = in data,
+    /// 2 = after data CRLF, 3 = done; `chunk_rem` is what is left of the
+    /// current chunk.
+    chunk_state: u8,
+    chunk_rem: u64,
+    chunk_line: Vec<u8>,
+    wire_bytes: u64,
     err: String,
     tls: Option<ClientConnection>,
     tls_out: Vec<u8>,
@@ -160,6 +173,11 @@ impl FetchDrive {
             content_len: None,
             ttfb_ms: 0,
             body_bytes: 0,
+            chunked: false,
+            chunk_state: 0,
+            chunk_rem: 0,
+            chunk_line: Vec::new(),
+            wire_bytes: 0,
             err: String::new(),
             tls: None,
             tls_out: Vec::new(),
@@ -186,7 +204,7 @@ impl FetchDrive {
         if self.head_done && self.err.is_empty() {
             if self.status != 200 {
                 self.err = format!("the test file answered {}", self.status);
-            } else if self.body_bytes >= self.job.max_bytes as u64 {
+            } else if self.wire_bytes >= self.job.max_bytes as u64 {
                 self.err = String::new();
                 return Some(self.finish(conn, now, None));
             }
@@ -351,16 +369,72 @@ impl FetchDrive {
                 let hdr = self.head[..p].to_vec();
                 self.parse_head(&hdr);
                 self.ttfb_ms = now.duration_since(self.started).as_millis() as u64;
-                let body = self.head[p + 4..].len() as u64;
-                self.body_bytes += body;
+                let body = self.head[p + 4..].to_vec();
                 self.head.clear();
                 self.head_done = true;
+                self.feed_body(&body, now);
             } else if self.head.len() > 32 * 1024 {
                 self.err = "response headers too large".into();
             }
             return;
         }
-        self.body_bytes += d.len() as u64;
+        self.feed_body(d, now);
+    }
+
+    /// Body bytes after the header: count payload only. For chunked
+    /// responses strip the chunk-size lines and trailing CRLFs so the
+    /// reported throughput is payload, not framing.
+    fn feed_body(&mut self, mut d: &[u8], _now: Instant) {
+        self.wire_bytes += d.len() as u64;
+        if !self.chunked {
+            self.body_bytes += d.len() as u64;
+            return;
+        }
+        while !d.is_empty() {
+            match self.chunk_state {
+                0 => {
+                    // size line, ends with CRLF
+                    match d.iter().position(|b| *b == b'\n') {
+                        Some(i) => {
+                            self.chunk_line.extend_from_slice(&d[..i]);
+                            if self.chunk_line.last() == Some(&b'\r') {
+                                self.chunk_line.pop();
+                            }
+                            let ln = String::from_utf8_lossy(&self.chunk_line);
+                            let sz = ln.split(';').next().and_then(|h| u64::from_str_radix(h.trim(), 16).ok()).unwrap_or(0);
+                            self.chunk_line.clear();
+                            self.chunk_rem = sz;
+                            d = &d[i + 1..];
+                            self.chunk_state = if sz == 0 { 3 } else { 1 };
+                        }
+                        None => {
+                            self.chunk_line.extend_from_slice(d);
+                            return;
+                        }
+                    }
+                }
+                1 => {
+                    let take = std::cmp::min(d.len() as u64, self.chunk_rem) as usize;
+                    self.body_bytes += take as u64;
+                    self.chunk_rem -= take as u64;
+                    d = &d[take..];
+                    if self.chunk_rem == 0 {
+                        self.chunk_state = 2;
+                    }
+                }
+                2 => {
+                    // consume CRLF after the data; tolerate either one
+                    match d.iter().position(|b| *b == b'\n') {
+                        Some(i) => {
+                            d = &d[i + 1..];
+                            self.chunk_state = 0;
+                        }
+                        None => return,
+                    }
+                }
+                _ => return,
+            }
+        }
     }
 
     fn parse_head(&mut self, hdr: &[u8]) {
@@ -378,6 +452,10 @@ impl FetchDrive {
             if let Some((k, v)) = l.split_once(':') {
                 if k.trim().eq_ignore_ascii_case("content-length") {
                     self.content_len = v.trim().parse::<u64>().ok();
+                } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+                {
+                    self.chunked = true;
                 }
             }
         }
@@ -406,5 +484,44 @@ impl FetchDrive {
             "{{\"ok\":true,\"status\":{},\"bytes\":{},\"ms\":{},\"ttfb_ms\":{},\"mbps\":{:.2},\"error\":\"\"}}",
             self.status, self.body_bytes, ms, self.ttfb_ms, mbps
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_drive() -> FetchDrive {
+        let job = Arc::new(FetchJob::new(
+            "127.0.0.1:1".to_string(),
+            Vec::new(),
+            1 << 20,
+            10_000,
+            None,
+        ));
+        FetchDrive::new(job, Instant::now())
+    }
+
+    #[test]
+    fn chunked_framing_is_not_counted_as_payload() {
+        let mut d = mk_drive();
+        d.head_done = true;
+        d.chunked = true;
+        // "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n" -> payload "hello world" = 11
+        let wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        // feed in awkward slices to exercise the state machine: each byte
+        // of the wire is delivered exactly once, in 1/3/2/7/4-byte slices.
+        let cuts = [1usize, 3, 2, 7, 4];
+        let mut i = 0usize;
+        let mut k = 0usize;
+        while i < wire.len() {
+            let cut = cuts[k % cuts.len()];
+            k += 1;
+            let j = std::cmp::min(i + cut, wire.len());
+            d.feed_body(&wire[i..j], Instant::now());
+            i = j;
+        }
+        assert_eq!(d.body_bytes, 11, "payload must be hello world only");
+        assert_eq!(d.wire_bytes, wire.len() as u64);
     }
 }

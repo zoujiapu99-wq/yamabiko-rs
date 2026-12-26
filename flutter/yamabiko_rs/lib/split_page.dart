@@ -36,6 +36,8 @@ class _SplitPageState extends State<SplitPage> {
   bool _trying = false;
   String _probeResult = '';
   bool _probing = false;
+  Map<String, dynamic> _ruleDiag = const {'dup': <int>[], 'bad': <int>[]};
+  String _ruleDiagSig = '';
 
   @override
   void dispose() {
@@ -67,6 +69,15 @@ class _SplitPageState extends State<SplitPage> {
           listenable: AppState.instance,
           builder: (context, _) {
             final s = AppState.instance;
+            // Rule diagnostics: duplicate / malformed lines, refreshed only
+            // when the rule text changes (not on every stats tick).
+            final sig = '${s.nameRules.length}|${s.nameRules.map((r) => r.kind + r.value + r.verdict).join(',')}';
+            if (sig != _ruleDiagSig) {
+              _ruleDiagSig = sig;
+              s.rulesDiag().then((d) {
+                if (mounted) setState(() => _ruleDiag = d);
+              });
+            }
             final st = s.stats;
             final directFlows = st?.directFlows ?? 0;
             final directTx = st?.directTx ?? 0;
@@ -361,6 +372,23 @@ class _SplitPageState extends State<SplitPage> {
                           ),
                         ],
                       ),
+                      if ((_ruleDiag['dup'] as List).isNotEmpty ||
+                          (_ruleDiag['bad'] as List).isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 4, bottom: 4),
+                          child: Text(
+                            [
+                              if ((_ruleDiag['dup'] as List).isNotEmpty)
+                                '重复规则（只取第一条）行号：${(_ruleDiag['dup'] as List).join(', ')}',
+                              if ((_ruleDiag['bad'] as List).isNotEmpty)
+                                '格式错误行号：${(_ruleDiag['bad'] as List).join(', ')}',
+                            ].join(' · '),
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: YamabikoColors.orange,
+                            ),
+                          ),
+                        ),
                       if (s.nameRules.isEmpty)
                         Padding(
                           padding: const EdgeInsets.only(top: 6, bottom: 4),
@@ -704,7 +732,10 @@ class _SplitPageState extends State<SplitPage> {
                         for (final d in s.recentDecisions.take(8))
                           Padding(
                             padding: const EdgeInsets.only(bottom: 6),
-                            child: Row(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
                               children: [
                                 Expanded(
                                   child: Text(
@@ -737,6 +768,25 @@ class _SplitPageState extends State<SplitPage> {
                                     color: YamabikoColors.muted(context),
                                   ),
                                 ),
+                              ],
+                                ),
+                                // Rule hit explanation: which rule kind and
+                                // value decided this flow (from the core's
+                                // RuleTrace). Only shown when the core reported
+                                // one (host rules; direct/CIDR fallbacks have none).
+                                if ((d['rule_kind'] as String? ?? '').isNotEmpty)
+                                  Padding(
+                                    padding: const EdgeInsets.only(top: 2),
+                                    child: Text(
+                                      '${(d['rule_kind'] as String).toUpperCase()} · ${d['rule_value'] ?? ''}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 10,
+                                        color: YamabikoColors.muted(context),
+                                      ),
+                                    ),
+                                  ),
                               ],
                             ),
                           ),

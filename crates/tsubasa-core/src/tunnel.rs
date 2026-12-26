@@ -867,6 +867,36 @@ impl Tunnel {
 
     /// One round of the version-2 side channel: when this path has a report
     /// owed and nothing else went, send it as a datagram of fields alone.
+    /// When the tunnel next has something to do (keepalive due, reconnect
+    /// result pending, path handshake pending). The iOS loop sleeps until
+    /// this moment instead of polling at a fixed 1 ms tick.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        if self.dead_flag {
+            return None;
+        }
+        if self.reconnecting() || self.reconnect_rx.is_some() {
+            return Some(Instant::now() + Duration::from_millis(100));
+        }
+        let mut best: Option<Instant> = None;
+        let mut cand = |d: Duration| {
+            let t = Instant::now() + d;
+            best = Some(match best {
+                Some(b) if b < t => b,
+                _ => t,
+            });
+        };
+        if self.paths.len() != self.socks.len() {
+            // pending path handshakes attach as they land
+            cand(Duration::from_millis(50));
+        }
+        if let Some(t) = self.last_out.checked_add(Duration::from_secs(15)) {
+            if t > Instant::now() {
+                cand(t.duration_since(Instant::now()));
+            }
+        }
+        best
+    }
+
     pub fn idle_tick(&mut self, _wait: Duration) {
         self.poll_pending_paths();
         if self.last_out.elapsed() >= Duration::from_secs(15) {

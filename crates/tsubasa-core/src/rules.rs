@@ -33,10 +33,13 @@ pub struct Rule {
 
 #[derive(Default, Clone, Debug)]
 pub struct RuleSet {
-    exact: HashMap<String, Action>,
-    suffix: HashMap<String, Action>,
-    keywords: Vec<(String, Action)>,
-    cidrs: Vec<(u32, u32, Action)>, // (network, mask, action)
+    exact: HashMap<String, (Action, usize)>,
+    suffix: HashMap<String, (Action, usize)>,
+    keywords: Vec<(String, Action, usize)>,
+    cidrs: Vec<(u32, u32, Action, usize)>, // (network, mask, action, line)
+    /// Per-kind hit counts recorded during parse, for the diagnostics view.
+    dup_lines: Vec<usize>,
+    bad_lines: Vec<usize>,
 }
 
 impl RuleSet {
@@ -59,8 +62,8 @@ impl RuleSet {
             .map(|(k, v)| (k.to_ascii_lowercase(), *v))
             .collect();
         let mut set = RuleSet::default();
-        for line in text.lines() {
-            let line = line.trim();
+        for (line_no, raw) in text.lines().enumerate() {
+            let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -84,18 +87,38 @@ impl RuleSet {
             let kind = k.trim().to_ascii_lowercase();
             match kind.as_str() {
                 "exact" => {
-                    set.exact.entry(value).or_insert(action);
-                }
-                "suffix" => {
-                    set.suffix.entry(value).or_insert(action);
-                }
-                "keyword" => set.keywords.push((value, action)),
-                "cidr" => {
-                    if let Some((net, mask)) = parse_cidr(&value) {
-                        set.cidrs.push((net, mask, action));
+                    if set.exact.contains_key(&value) {
+                        set.dup_lines.push(line_no + 1);
+                    } else {
+                        set.exact.insert(value, (action, line_no + 1));
                     }
                 }
-                _ => {}
+                "suffix" => {
+                    if set.suffix.contains_key(&value) {
+                        set.dup_lines.push(line_no + 1);
+                    } else {
+                        set.suffix.insert(value, (action, line_no + 1));
+                    }
+                }
+                "keyword" => {
+                    if set.keywords.iter().any(|(k, _, _)| *k == value) {
+                        set.dup_lines.push(line_no + 1);
+                    } else {
+                        set.keywords.push((value, action, line_no + 1));
+                    }
+                }
+                "cidr" => {
+                    if let Some((net, mask)) = parse_cidr(&value) {
+                        if set.cidrs.iter().any(|(n, m, _, _)| *n == net && *m == mask) {
+                            set.dup_lines.push(line_no + 1);
+                        } else {
+                            set.cidrs.push((net, mask, action, line_no + 1));
+                        }
+                    } else {
+                        set.bad_lines.push(line_no + 1);
+                    }
+                }
+                _ => set.bad_lines.push(line_no + 1),
             }
         }
         set
@@ -114,12 +137,12 @@ impl RuleSet {
     /// then keywords.
     pub fn domain(&self, host: &str) -> Option<Action> {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
-        if let Some(a) = self.exact.get(&host) {
+        if let Some((a, _)) = self.exact.get(&host) {
             return Some(*a);
         }
         let mut cur = host.as_str();
         loop {
-            if let Some(a) = self.suffix.get(cur) {
+            if let Some((a, _)) = self.suffix.get(cur) {
                 return Some(*a);
             }
             match cur.find('.') {
@@ -127,7 +150,7 @@ impl RuleSet {
                 None => break,
             }
         }
-        for (k, a) in &self.keywords {
+        for (k, a, _) in &self.keywords {
             if host.contains(k.as_str()) {
                 return Some(*a);
             }
@@ -142,15 +165,15 @@ impl RuleSet {
         let a = u32::from(ip);
         self.cidrs
             .iter()
-            .find(|(net, mask, _)| a & *mask == *net)
-            .map(|(_, _, action)| *action)
+            .find(|(net, mask, _, _)| a & *mask == *net)
+            .map(|(_, _, action, _)| *action)
     }
 
     /// The first matching IP-CIDR rule for an IPv4 destination with the
     /// rule's index and text value, for the rule-trace view.
     fn ipv4_trace(&self, ip: Ipv4Addr) -> Option<(usize, u8, Action)> {
         let a = u32::from(ip);
-        self.cidrs.iter().enumerate().find_map(|(i, (net, mask, action))| {
+        self.cidrs.iter().enumerate().find_map(|(i, (net, mask, action, _))| {
             if a & *mask == *net {
                 Some((i, mask.count_ones() as u8, *action))
             } else {
@@ -164,20 +187,22 @@ impl RuleSet {
     /// `None` when only the country / default route applies.
     pub fn trace_domain(&self, host: &str) -> Option<RuleTrace> {
         let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-        if let Some(a) = self.exact.get(&host) {
+        if let Some((a, ln)) = self.exact.get(&host) {
             return Some(RuleTrace {
                 kind: Kind::Exact,
                 value: host.clone(),
                 action: *a,
+                line: *ln,
             });
         }
         let mut cur = host.as_str();
         loop {
-            if let Some(a) = self.suffix.get(cur) {
+            if let Some((a, ln)) = self.suffix.get(cur) {
                 return Some(RuleTrace {
                     kind: Kind::Suffix,
                     value: cur.to_string(),
                     action: *a,
+                    line: *ln,
                 });
             }
             match cur.find('.') {
@@ -185,12 +210,13 @@ impl RuleSet {
                 None => break,
             }
         }
-        for (k, a) in &self.keywords {
+        for (k, a, ln) in &self.keywords {
             if host.contains(k.as_str()) {
                 return Some(RuleTrace {
                     kind: Kind::Keyword,
                     value: k.clone(),
                     action: *a,
+                    line: *ln,
                 });
             }
         }
@@ -199,12 +225,23 @@ impl RuleSet {
 
     /// Explain the IP-CIDR rule that matches `ip`, if any.
     pub fn trace_ipv4(&self, ip: Ipv4Addr) -> Option<RuleTrace> {
-        let (_, prefix, action) = self.ipv4_trace(ip)?;
+        let (i, prefix, action) = self.ipv4_trace(ip)?;
         Some(RuleTrace {
             kind: Kind::Cidr,
             value: format!("{ip}/{prefix}"),
             action,
+            line: self.cidrs.get(i).map(|c| c.3).unwrap_or(0),
         })
+    }
+
+    /// Diagnostics for the rule editor: duplicate rule lines (which are
+    /// dropped, the first occurrence wins) and malformed lines (bad kind
+    /// or unparseable CIDR). Returned as `{"dup":[..],"bad":[..]}`.
+    pub fn diagnostics_json(&self) -> String {
+        fn arr(v: &[usize]) -> String {
+            v.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",")
+        }
+        format!("{{\"dup\":[{}],\"bad\":[{}]}}", arr(&self.dup_lines), arr(&self.bad_lines))
     }
 }
 
@@ -214,6 +251,9 @@ pub struct RuleTrace {
     pub kind: Kind,
     pub value: String,
     pub action: Action,
+    /// 1-based line number of the matching rule in the rules text (0 when
+    /// the rule came from a synthetic source such as a fallback).
+    pub line: usize,
 }
 
 impl Kind {
@@ -504,5 +544,24 @@ mod tests {
     fn cidr_first_match_wins() {
         let set = RuleSet::parse("cidr|10.0.0.0/8|proxy\ncidr|10.1.0.0/16|direct\n");
         assert_eq!(set.ipv4(Ipv4Addr::new(10, 1, 2, 3)), Some(Action::Tunnel));
+    }
+
+    #[test]
+    fn trace_carries_the_rule_line_number() {
+        let set = RuleSet::parse(
+            "# comment\nsuffix|b.com|proxy\nexact|a.com|direct\ncidr|10.1.0.0/16|direct\n",
+        );
+        assert_eq!(set.trace_domain("a.com").unwrap().line, 3);
+        assert_eq!(set.trace_domain("x.b.com").unwrap().line, 2);
+        assert_eq!(set.trace_ipv4(Ipv4Addr::new(10, 1, 7, 9)).unwrap().line, 4);
+    }
+
+    #[test]
+    fn diagnostics_reports_duplicate_and_bad_lines() {
+        let set = RuleSet::parse(
+            "suffix|b.com|proxy\nsuffix|b.com|direct\nbad|line|direct\ncidr|10.0.0.0/33|direct\n",
+        );
+        let d = set.diagnostics_json();
+        assert_eq!(d, "{\"dup\":[2],\"bad\":[3,4]}");
     }
 }

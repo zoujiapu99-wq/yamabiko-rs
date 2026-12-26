@@ -210,7 +210,10 @@ class NodeConfig {
     final q = <String, String>{};
     if (look.isNotEmpty) q['look'] = look;
     if (look.isEmpty && obfs) q['obfs'] = obfsPrefix == 'tls' ? 'tls' : 'quic';
-    if (paths > 1) q['paths'] = '$paths';
+    // Always write paths, including 1: the importer defaults to 4 when the
+    // key is missing, so a single-path node shared and re-imported came back
+    // as a 4-path node (the old code wrote only `paths > 1`).
+    q['paths'] = '$paths';
     if (transport != 'auto') q['transport'] = transport;
     if (hop.isNotEmpty) q['hop'] = hop;
     if (!fec) q['fec'] = 'false';
@@ -380,6 +383,9 @@ class RustStats {
   final int repairs;
   final int bw;
   final String cc;
+  final String look; // '' | 'quic' | 'tls' — what the live session is using
+  final bool fec;
+  final Map<String, dynamic> diag;
   final int directFlows;
   final int directTx;
   final int directRx;
@@ -425,6 +431,9 @@ class RustStats {
     required this.repairs,
     required this.bw,
     required this.cc,
+    this.look = '',
+    this.fec = true,
+    this.diag = const {},
     required this.directFlows,
     required this.directTx,
     required this.directRx,
@@ -482,6 +491,11 @@ class RustStats {
         repairs: n('repairs'),
         bw: n('bw'),
         cc: (m['cc'] as String?) ?? '',
+        look: (m['look'] as String?) ?? '',
+        fec: (m['fec'] as bool?) ?? true,
+        diag: (m['diag'] is Map)
+            ? Map<String, dynamic>.from(m['diag'] as Map)
+            : const {},
         directFlows: n('direct_flows'),
         directTx: n('direct_tx'),
         directRx: n('direct_rx'),
@@ -529,8 +543,14 @@ class RustStats {
   }
 
   /// The wire protocol and the stream congestion control: UDP carries the
-  /// look/stream packets, BBR drives the stream layer.
-  String get transportChannel => 'UDP+BBR';
+  /// look/stream packets, BBR drives the stream layer. `look == 'tls'` means
+  /// the session is on the local TLS relay fallback (a UDP-blackholed
+  /// network), which the old hard-coded "UDP+BBR" label hid.
+  String get transportChannel {
+    final wire = look == 'tls' ? 'TLS' : 'UDP';
+    final fecTag = fec ? ' · FEC 开' : ' · FEC 关';
+    return '$wire+BBR$fecTag';
+  }
 }
 
 /// 分流 → 域名规则 (the names desk's rules): a domain suffix / exact name /
@@ -747,7 +767,22 @@ class AppState extends ChangeNotifier {
     try {
       last = await _ch.invokeMethod<String>('lastError') ?? '';
     } catch (_) {}
-    return '$_connDiag\n-- last disconnect --\n${last.isEmpty ? '(none)' : last}\n-- tunnel logs --\n${logBuf.isEmpty ? '(empty)' : logBuf}';
+    final st = stats;
+    final diag = st?.diag ?? const <String, dynamic>{};
+    final summary = StringBuffer()
+      ..writeln('-- summary --')
+      ..writeln('app: $reportMeta')
+      ..writeln('up: ${st?.up ?? false} switching: ${st?.switching ?? false}')
+      ..writeln('transport: ${st != null ? (st.look == 'tls' ? 'TLS relay' : 'UDP') : '-'}  '
+          'fec: ${st?.fec ?? true}  cc: ${st?.cc ?? '-'}')
+      ..writeln('paths: ${st?.paths.length ?? 0}  flows: ${st?.flows ?? 0}  '
+          'direct slots: ${diag['direct_slots'] ?? st?.directFlows ?? 0}')
+      ..writeln('lanes: active ${diag['lanes_active'] ?? '-'}  retiring ${diag['lanes_retiring'] ?? '-'}')
+      ..writeln('buf peak: ${diag['peak_buf'] ?? '-'}  backpressure: ${diag['backpressure'] ?? '-'}')
+      ..writeln('reconnects: ${diag['reconnects'] ?? '-'}  tun wait: ${diag['tun_wait'] ?? '-'}')
+      ..writeln('dns: q ${st?.dnsQuestions ?? 0} direct ${st?.dnsDirect ?? 0} '
+          'blocked ${st?.dnsBlocked ?? 0} passed ${st?.dnsPassed ?? 0}');
+    return '$summary$_connDiag\n-- last disconnect --\n${last.isEmpty ? '(none)' : last}\n-- tunnel logs --\n${logBuf.isEmpty ? '(empty)' : logBuf}';
   }
 
   /// 启动后等待隧道建立时显示“连接中”，避免点了按钮却像没反应。
@@ -1201,6 +1236,25 @@ class AppState extends ChangeNotifier {
       if (m is Map) return '${m['verdict'] ?? ''}';
     } catch (_) {}
     return '';
+  }
+
+  /// Rule diagnostics from the core: duplicate lines (the first occurrence
+  /// wins, later ones are dropped) and malformed lines, parsed from the same
+  /// rules text the tunnel uses (`rulesWire`).
+  Future<Map<String, dynamic>> rulesDiag() async {
+    try {
+      final raw = await _ch.invokeMethod<String>('rulesDiag', {
+        'rules': rulesWire,
+      }) ?? '{}';
+      final m = jsonDecode(raw);
+      if (m is Map) {
+        return {
+          'dup': (m['dup'] is List ? m['dup'] as List : const []).cast<int>(),
+          'bad': (m['bad'] is List ? m['bad'] as List : const []).cast<int>(),
+        };
+      }
+    } catch (_) {}
+    return {'dup': <int>[], 'bad': <int>[]};
   }
 
   /// names.probe: ask domestic DNS and report whether the answer is in the
@@ -1849,23 +1903,28 @@ class AppState extends ChangeNotifier {
     final parsed = parseSubscriptionText(text);
     if (parsed.isEmpty) return '订阅里没有 tsubasa:// 节点';
 
+    String nodeKey(NodeConfig n) =>
+        '${n.server}|${n.password}|${n.sni}|${n.fec}|${n.transport}|${n.look}|${n.paths}|${n.hop}|${n.obfsPrefix}';
     final fresh = <NodeConfig>[];
     final seen = <String>{};
     for (final n in parsed) {
-      final key = '${n.server}|${n.password}';
+      // A subscription listing several nodes on the same server+password
+      // with different SNI / FEC / transport (QUIC direct vs TLS relay,
+      // FEC on vs off) is not a duplicate: the old key swallowed those.
+      final key = nodeKey(n);
       if (seen.add(key)) fresh.add(n);
     }
     final oldIds = subNodeIds.toSet();
     final oldByKey = <String, String>{
       for (final n in nodes)
-        if (oldIds.contains(n.id)) '${n.server}|${n.password}': n.id,
+        if (oldIds.contains(n.id)) nodeKey(n): n.id,
     };
     nodes.removeWhere((n) => oldIds.contains(n.id));
     // Keep a subscription node's stable id across refreshes (and therefore
     // its channel/active-node links). Only genuinely new endpoints get a new id.
     final used = <String>{for (final n in nodes) n.id};
     for (final n in fresh) {
-      final existing = oldByKey['${n.server}|${n.password}'];
+      final existing = oldByKey[nodeKey(n)];
       late String id;
       if (existing == null) {
         id = _newNodeId();

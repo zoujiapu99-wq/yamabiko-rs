@@ -23,6 +23,14 @@ use tsubasa_core::tunnel::Tunnel;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static ENGINE: OnceLock<Mutex<Option<thread::JoinHandle<()>>>> = OnceLock::new();
+/// Serialises `ym_start_ex` (stop old, wait, reset globals, spawn) so two
+/// concurrent starts cannot interleave: the old one's thread could clear the
+/// stop flag a new engine set, or join a handle while a new one is spawned.
+static START_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+/// Node-level FEC switch, set by the Swift/Kotlin host before `ym_start_ex`.
+/// Kept as a global so `ym_start_ex`'s C ABI does not grow another parameter
+/// (existing Swift callers compiled against Bridging.h keep working).
+static FEC_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static READY: AtomicI32 = AtomicI32::new(0);
 static IN_Q: OnceLock<Mutex<VecDeque<Vec<u8>>>> = OnceLock::new();
 static IN_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -255,7 +263,8 @@ fn run_engine(server: String, password: String, sni: String, rules_text: String,
         max_packet: 1200,
         stream_window: 16 << 20,
         conn_window: 64 << 20,
-        tail_repair: true,
+        tail_repair: FEC_ON.load(Ordering::SeqCst),
+        fec: FEC_ON.load(Ordering::SeqCst),
         keepalive: Some(Duration::from_secs(5)),
         ..StreamConfig::default()
     });
@@ -421,7 +430,7 @@ fn run_engine(server: String, password: String, sni: String, rules_text: String,
                 if q.len() > 4096 { let n = q.len() - 4096; q.drain(0..n); }
             }
         }
-        if last.elapsed() >= Duration::from_millis(500) {
+        if last.elapsed() >= Duration::from_millis(1000) {
             last = Instant::now();
             let st = conns[0].stats();
             let loss = if st.loss.is_finite() && st.loss > 0.0 { st.loss } else { 0.0 };
@@ -450,43 +459,69 @@ fn run_engine(server: String, password: String, sni: String, rules_text: String,
         for t in lane_tunnels.iter_mut() {
             t.idle_tick(Duration::from_millis(0));
         }
-        if tunnel.needs_reconnect() {
+        if tunnel.needs_reconnect() && !tunnel.reconnecting() {
             let quiet = tunnel.quiet_for();
-            match tunnel.reconnect(Duration::from_secs(6)) {
-                Ok(()) => {
-                    log(&format!("session reconnected after {}s of silence", quiet.as_secs()));
-                    if quiet > Duration::from_secs(120) {
-                        // The server drops a stream connection after two minutes
-                        // with nothing on it. Past that a late re-handshake
-                        // cannot resume the old streams; start new ones and
-                        // fresh stack state so new connections work again.
-                        net = new_net();
-                        net.set_route(RouteCfg { rule_mode: true, domestic: route_domestic(&domestic) });
-                        net.set_rules(rules_base.clone());
-                        net.set_lanes(1 + lane_tunnels.len());
-                        dns_desk = names::DnsDesk::new(rules_base.clone());
-                        token = {
-                            use std::time::{SystemTime, UNIX_EPOCH};
-                            SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0) | 0xa500_0000
-                        };
-                        tokens[0] = token;
-                        for i in 1..tokens.len() {
-                            tokens[i] = token.wrapping_add(i as u32);
-                        }
-                        for c in conns.iter_mut() { *c = make_conn(); }
-                        if let Some(f) = fetch_job.take() {
-                            f.job.deliver("{\"ok\":false,\"error\":\"session reset\"}".to_string());
-                        }
-                        log("stream layer and netstack reset after long silence");
-                    }
-                    for c in conns.iter_mut() { c.ping(); }
-                }
+            let _ = quiet;
+            match tunnel.reconnect_split() {
+                Ok(()) => log("reconnect: background handshake started"),
                 Err(e) => log(&format!("reconnect: {e}")),
             }
         }
-        // Keep timers responsive without spinning a full core: work gets a
-        // short yield so bursts keep flowing, idle waits one millisecond.
-        thread::sleep(Duration::from_micros(if did_work { 250 } else { 1000 }));
+        if tunnel.reconnecting() {
+            if let Some(r) = tunnel.poll_reconnect() {
+                match r {
+                    Ok(()) => {
+                        let quiet = tunnel.quiet_for();
+                        log("session reconnected (background)");
+                        if quiet > Duration::from_secs(120) {
+                            net = new_net();
+                            net.set_route(RouteCfg { rule_mode: true, domestic: route_domestic(&domestic) });
+                            net.set_rules(rules_base.clone());
+                            net.set_lanes(1 + lane_tunnels.len());
+                            dns_desk = names::DnsDesk::new(rules_base.clone());
+                            token = {
+                                use std::time::{SystemTime, UNIX_EPOCH};
+                                SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0) | 0xa500_0000
+                            };
+                            tokens[0] = token;
+                            for i in 1..tokens.len() {
+                                tokens[i] = token.wrapping_add(i as u32);
+                            }
+                            for c in conns.iter_mut() { *c = make_conn(); }
+                            if let Some(f) = fetch_job.take() {
+                                f.job.deliver("{\"ok\":false,\"error\":\"session reset\"}".to_string());
+                            }
+                            log("stream layer and netstack reset after long silence");
+                        }
+                        for c in conns.iter_mut() { c.ping(); }
+                    }
+                    Err(e) => log(&format!("reconnect: {e}")),
+                }
+            }
+        }
+        // Sleep until the next timer that matters instead of a fixed
+        // 250µs/1ms tick. The old loop woke 1000 times a second idle and
+        // 4000 times a second under load: sleeping on the nearest deadline
+        // (conn timers, tunnel keepalive, reconnect, next stats refresh)
+        // drops idle CPU to near zero and shortens retransmit latency.
+        let now = Instant::now();
+        let mut wait = Duration::from_millis(if did_work { 1 } else { 50 });
+        for c in conns.iter_mut() {
+            if let Some(dl) = c.next_deadline(now) {
+                let due = dl.saturating_duration_since(now);
+                if due < wait { wait = due; }
+            }
+        }
+        if let Some(dl) = tunnel.next_deadline() {
+            let due = dl.saturating_duration_since(now);
+            if due < wait { wait = due; }
+        }
+        if wait < Duration::from_micros(250) {
+            wait = Duration::from_micros(250);
+        }
+        if !wait.is_zero() {
+            thread::sleep(wait);
+        }
     }
     log("stopped");
     if let Some(f) = fetch_job.take() {
@@ -494,6 +529,12 @@ fn run_engine(server: String, password: String, sni: String, rules_text: String,
     }
     fetch::fail_queue("tunnel stopped");
     READY.store(0, Ordering::SeqCst);
+}
+
+/// Set the node-level FEC switch (true = generate stripes, false = off).
+#[no_mangle]
+pub extern "C" fn ym_set_fec(on: i32) {
+    FEC_ON.store(on != 0, Ordering::SeqCst);
 }
 
 #[no_mangle]
@@ -507,9 +548,11 @@ pub extern "C" fn ym_start(server: *const c_char, password: *const c_char, sni: 
 pub extern "C" fn ym_start_ex(server: *const c_char, password: *const c_char, sni: *const c_char,
                               rules: *const c_char, paths: i32, domestic: *const c_char,
                               lanes: *const c_char, fallback: *const c_char) -> i32 {
-    // One engine at a time: stop the old one and wait for it to leave its
-    // queues and globals before the new one clears the stop flag.
-    STOP.store(true, Ordering::SeqCst);
+    // One engine at a time. Hold the start lock across the whole
+    // stop/join/reset/spawn sequence: two quick stop+start calls (Swift's
+    // queue racing with the extension) could otherwise both join and both
+    // spawn, with the newer engine clearing the stop flag the older one set.
+    let guard = START_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
     let slot = ENGINE.get_or_init(|| Mutex::new(None));
     let old = slot.lock().ok().and_then(|mut g| g.take());
     if let Some(h) = old { let _ = h.join(); }
@@ -522,6 +565,7 @@ pub extern "C" fn ym_start_ex(server: *const c_char, password: *const c_char, sn
     if let Ok(mut q) = in_q().lock() { q.clear(); }
     IN_BYTES.store(0, Ordering::Relaxed);
     if let Ok(mut q) = out_q().lock() { q.clear(); }
+    let fec = FEC_ON.load(Ordering::SeqCst);
     let server = cstr(server); let password = cstr(password); let sni = cstr(sni); let rules_text = cstr(rules);
     let domestic = cstr(domestic); let lanes = cstr(lanes); let fallback = cstr(fallback);
     if server.is_empty() || password.is_empty() {
@@ -622,6 +666,16 @@ pub extern "C" fn ym_try_name(rules: *const c_char, host: *const c_char) -> *con
         _ => "",
     };
     let out = format!("{{\"verdict\":\"{verdict}\"}}");
+    tls_c(&TRY_C, &out)
+}
+
+/// Rule diagnostics (duplicate / malformed lines) for the rule editor.
+#[no_mangle]
+pub extern "C" fn ym_rules_diag(rules: *const c_char) -> *const c_char {
+    let rules_text = cstr(rules);
+    let all = collect_rules(&rules_text);
+    let set = RuleSet::parse(&all);
+    let out = set.diagnostics_json();
     tls_c(&TRY_C, &out)
 }
 

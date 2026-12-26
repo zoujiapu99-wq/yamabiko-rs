@@ -209,9 +209,11 @@ struct Decision {
     host: String,
     target: String,
     route: &'static str,
-    /// Which rule matched (kind + value), empty for the country/default route.
+    /// Which rule matched (kind + value + 1-based line in the rule text),
+    /// empty for the country/default route.
     rule_kind: &'static str,
     rule_value: String,
+    rule_line: usize,
 }
 
 pub struct RuleTraceOut {
@@ -220,6 +222,7 @@ pub struct RuleTraceOut {
     pub route: String,
     pub rule_kind: String,
     pub rule_value: String,
+    pub rule_line: usize,
     pub country: String,
 }
 
@@ -409,6 +412,23 @@ impl NetStack {
 
     /// Peak buffered bytes (to_app + to_conn across flows) and how often the
     /// byte budget paused a flow's reads.
+    /// Lane counts for the diagnostics report: active (not retired) and
+    /// retired-but-still-draining lanes. Derived from `lane_flows` +
+    /// `retired` so it never disagrees with the reclamation logic.
+    pub fn lane_counts(&self) -> (usize, usize) {
+        let n = self.lane_flows.len();
+        let mut retiring = 0usize;
+        for i in 0..n {
+            if self.retired.get(i).copied().unwrap_or(false)
+                && self.lane_flows[i] > 0
+            {
+                retiring += 1;
+            }
+        }
+        let active = n.saturating_sub(self.retired.iter().filter(|r| **r).count());
+        (active, retiring)
+    }
+
     pub fn buffer_stats(&self) -> (usize, u64) {
         (self.peak_buffer_bytes, self.backpressure_events)
     }
@@ -423,6 +443,7 @@ impl NetStack {
             route: String::new(),
             rule_kind: String::new(),
             rule_value: String::new(),
+            rule_line: 0,
             country: String::new(),
         };
         let mut route = |r: &str, k: &str, v: String| {
@@ -432,6 +453,7 @@ impl NetStack {
         };
         if let Some(t) = self.rules.trace_domain(&out.host) {
             let v = t.value.clone();
+            out.rule_line = t.line;
             match t.action {
                 Action::Direct => route("direct", t.kind.as_str(), v),
                 Action::Tunnel => route("tunnel", t.kind.as_str(), v),
@@ -479,11 +501,12 @@ impl NetStack {
     pub fn trace_json(&self, host: &str, ip: Option<Ipv4Addr>) -> String {
         let t = self.trace(host, ip);
         format!(
-            "{{\"host\":\"{}\",\"route\":\"{}\",\"kind\":\"{}\",\"value\":\"{}\",\"country\":\"{}\",\"lanes\":{}}}",
+            "{{\"host\":\"{}\",\"route\":\"{}\",\"kind\":\"{}\",\"value\":\"{}\",\"line\":{},\"country\":\"{}\",\"lanes\":{}}}",
             json_esc(&t.host),
             json_esc(&t.route),
             json_esc(&t.rule_kind),
             json_esc(&t.rule_value),
+            t.rule_line,
             json_esc(&t.country),
             self.lanes
         )
@@ -701,36 +724,38 @@ impl NetStack {
                     let host = f.domain.clone().unwrap_or_else(|| f.target.clone());
                     let mut trace_kind: &'static str = "default";
                     let mut trace_value = String::new();
-                    let (by_rule, kind, value) = {
+                    let mut trace_line: usize = 0;
+                    let (by_rule, kind, value, line) = {
                         if let Some(d) = domain.as_deref() {
                             if let Some(t) = rules.trace_domain(d) {
-                                (Some(t.action), t.kind.as_str(), t.value)
+                                (Some(t.action), t.kind.as_str(), t.value, t.line)
                             } else if let IpAddress::Ipv4(a) = f.remote {
                                 if let Some(t) = rules.trace_ipv4(a) {
-                                    (Some(t.action), t.kind.as_str(), t.value)
+                                    (Some(t.action), t.kind.as_str(), t.value, t.line)
                                 } else if let Some(a2) = self.ip_rules.get(&a).copied() {
-                                    (Some(a2), "dns", format!("{a}"))
+                                    (Some(a2), "dns", format!("{a}"), 0)
                                 } else {
-                                    (None, "", String::new())
+                                    (None, "", String::new(), 0)
                                 }
                             } else {
-                                (None, "", String::new())
+                                (None, "", String::new(), 0)
                             }
                         } else if let IpAddress::Ipv4(a) = f.remote {
                             if let Some(t) = rules.trace_ipv4(a) {
-                                (Some(t.action), t.kind.as_str(), t.value)
+                                (Some(t.action), t.kind.as_str(), t.value, t.line)
                             } else if let Some(a2) = self.ip_rules.get(&a).copied() {
-                                (Some(a2), "dns", format!("{a}"))
+                                (Some(a2), "dns", format!("{a}"), 0)
                             } else {
-                                (None, "", String::new())
+                                (None, "", String::new(), 0)
                             }
                         } else {
-                            (None, "", String::new())
+                            (None, "", String::new(), 0)
                         }
                     };
                     if by_rule.is_some() {
                         trace_kind = kind;
                         trace_value = value.clone();
+                        trace_line = line;
                     }
                     let mut took: &'static str = "tunnel";
                     let mut lane_used: u8 = f.lane;
@@ -823,6 +848,7 @@ impl NetStack {
                         route: took,
                         rule_kind: trace_kind,
                         rule_value: trace_value,
+                        rule_line: trace_line,
                     });
                     if let Some(n) = lane_flows.get_mut(lane_used as usize) {
                         *n += 1;
@@ -1294,6 +1320,8 @@ impl NetStack {
             out.push_str(d.rule_kind);
             out.push_str("\",\"rule_value\":\"");
             out.push_str(&json_esc(&d.rule_value));
+            out.push_str("\",\"rule_line\":");
+            out.push_str(&d.rule_line.to_string());
             out.push_str("\",\"age\":");
             out.push_str(&d.at.elapsed().as_secs().to_string());
             out.push('}');

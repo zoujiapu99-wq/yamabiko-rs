@@ -77,6 +77,7 @@ final class YamabikoBridge: NSObject, FlutterPlugin {
     case "probeName": probeName(args["host"] as? String ?? "", result)
     case "setAutoReport": setAutoReport(args, result)
     case "tryName": tryName(args, result)
+    case "rulesDiag": rulesDiag(args, result)
     case "probe": probe(args, result)
     case "countries": result(String(cString: ym_countries()))
     case "domesticInfo": domesticInfo(args["cc"] as? String ?? "cn", result)
@@ -374,6 +375,12 @@ final class YamabikoBridge: NSObject, FlutterPlugin {
     let out: String = rules.withCString { rz in
       host.withCString { hz in String(cString: ym_try_name(rz, hz)) }
     }
+    result(out)
+  }
+
+  private func rulesDiag(_ args: [String: Any], _ result: @escaping FlutterResult) {
+    let rules = args["rules"] as? String ?? ""
+    let out: String = rules.withCString { rz in String(cString: ym_rules_diag(rz)) }
     result(out)
   }
 

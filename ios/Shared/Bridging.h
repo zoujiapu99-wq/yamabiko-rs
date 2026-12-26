@@ -17,6 +17,8 @@ const char *ym_stats(void);
 const char *ym_probe_name(const char *host);
 int32_t ym_probe(const char *server, const char *password, const char *sni);
 const char *ym_try_name(const char *rules, const char *host);
+const char *ym_rules_diag(const char *rules);
+void ym_set_fec(int32_t on);
 const char *ym_countries(void);
 const char *ym_domestic_info(const char *cc);
 const char *ym_flows(void);

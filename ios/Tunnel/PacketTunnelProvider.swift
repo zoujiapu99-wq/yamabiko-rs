@@ -71,7 +71,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
           completionHandler(NSError(domain: "marmot", code: 2, userInfo: [NSLocalizedDescriptionKey: why]))
           return
         }
-        let ready = ym_wait_ready(26000)
+        // The core budgets 11s (direct) + 6s (fallback) + up to 8s per lane,
+        // which can reach ~25s; 26s left about one second of slack. Wait 32s.
+        let ready = ym_wait_ready(32000)
         self.note("wait_ready=\(ready)")
         if ready != 1 {
           let why = ready == 0 ? "连接超时" : String(cString: ym_error())

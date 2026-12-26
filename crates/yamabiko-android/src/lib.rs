@@ -17,6 +17,16 @@ mod fetch;
 
 // The service's counters, readable from Kotlin at any time (nativeStats).
 static S_UP: AtomicBool = AtomicBool::new(false);
+/// What the live tunnel is actually doing: "quic" (direct UDP look) or
+/// "tls" (local TLS relay fallback), plus whether FEC repair generation is
+/// on. The Flutter home screen used to hard-code "UDP+BBR" regardless.
+static S_LOOK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Extra diagnostics for the one-tap report: buffer peaks, lane counts,
+/// reconnect count, Direct slot usage, TUN queue depth.
+static S_DIAG_JSON: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static S_FEC: AtomicBool = AtomicBool::new(true);
+/// Successful background reconnects (main tunnel) since start.
+static S_RECONNECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static S_SESSION: AtomicU32 = AtomicU32::new(0);
 static S_TUN_IN: AtomicU64 = AtomicU64::new(0);
 static S_TUN_OUT: AtomicU64 = AtomicU64::new(0);
@@ -154,6 +164,7 @@ pub fn stats_json() -> String {
     let dns = if dns.is_empty() { "{}".to_string() } else { dns };
     let dns_decisions = S_DNS_DECISIONS_JSON.lock().map(|g| g.clone()).unwrap_or_default();
     let dns_decisions = if dns_decisions.is_empty() { "[]".to_string() } else { dns_decisions };
+    let diag = S_DIAG_JSON.lock().map(|g| g.clone()).unwrap_or_default();
     let err = S_ERR
         .lock()
         .ok()
@@ -165,7 +176,7 @@ pub fn stats_json() -> String {
         .and_then(|g| g.clone())
         .unwrap_or_default();
     format!(
-        "{{\"up\":{},\"switching\":{},\"switch_err\":\"{}\",\"session\":\"{:08x}\",\"paths\":{},\"tun_in\":{},\"tun_out\":{},\"v6\":{},\"six_flows\":{},\"tcp_in\":{},\"flows\":{},\"sfx\":{},\"sfrx\":{},\"sent\":{},\"recv\":{},\"tx_bytes\":{},\"rx_bytes\":{},\"sfx_bytes\":{},\"sfrx_bytes\":{},\"raw_tx_bytes\":{},\"raw_rx_bytes\":{},\"rtt_us\":{},\"min_rtt_us\":{},\"loss_pm\":{},\"cwnd\":{},\"sent_pkts\":{},\"delivered\":{},\"lost\":{},\"rebuilt\":{},\"repaired\":{},\"repairs\":{},\"bw\":{},\"cc\":\"{}\",\"direct_flows\":{},\"direct_tx\":{},\"direct_rx\":{},\"hops\":{},\"dns\":{},\"dns_decisions\":{},\"err\":\"{}\"}}",
+        "{{\"up\":{},\"switching\":{},\"switch_err\":\"{}\",\"session\":\"{:08x}\",\"paths\":{},\"tun_in\":{},\"tun_out\":{},\"v6\":{},\"six_flows\":{},\"tcp_in\":{},\"flows\":{},\"sfx\":{},\"sfrx\":{},\"sent\":{},\"recv\":{},\"tx_bytes\":{},\"rx_bytes\":{},\"sfx_bytes\":{},\"sfrx_bytes\":{},\"raw_tx_bytes\":{},\"raw_rx_bytes\":{},\"rtt_us\":{},\"min_rtt_us\":{},\"loss_pm\":{},\"cwnd\":{},\"sent_pkts\":{},\"delivered\":{},\"lost\":{},\"rebuilt\":{},\"repaired\":{},\"repairs\":{},\"bw\":{},\"cc\":\"{}\",\"look\":\"{}\",\"fec\":{},\"direct_flows\":{},\"direct_tx\":{},\"direct_rx\":{},\"hops\":{},\"dns\":{},\"dns_decisions\":{},\"diag\":{},\"err\":\"{}\"}}",
         S_UP.load(Ordering::Relaxed),
         S_SWITCHING.load(Ordering::Relaxed),
         json_escape(&switch_err),
@@ -199,12 +210,15 @@ pub fn stats_json() -> String {
         S_REPAIRS.load(Ordering::Relaxed),
         S_BW.load(Ordering::Relaxed),
         cc_name(S_CC_MODE.load(Ordering::Relaxed)),
+        json_escape(&S_LOOK.lock().ok().and_then(|g| g.clone()).unwrap_or_default()),
+        S_FEC.load(Ordering::Relaxed),
         S_DIRECTS.load(Ordering::Relaxed),
         S_DIRECT_TX.load(Ordering::Relaxed),
         S_DIRECT_RX.load(Ordering::Relaxed),
         hops,
         dns,
         dns_decisions,
+        if diag.is_empty() { "{}".to_string() } else { diag },
         json_escape(&err)
     )
 }
@@ -881,6 +895,8 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
         }
     }
     S_SESSION.store(tunnel.session.id(), Ordering::Relaxed);
+    if let Ok(mut g) = S_LOOK.lock() { *g = Some(cfg.look.clone()); }
+    S_FEC.store(cfg.fec, Ordering::Relaxed);
     S_UP.store(true, Ordering::Relaxed);
     log(&format!(
         "tunnel up: session {:08x} caps {:x} paths {}",
@@ -1595,6 +1611,22 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
             if let Ok(mut g) = S_OWNERS_PENDING.lock() {
                 *g = net.pending_owners();
             }
+            let (peak_buf, bp_events) = net.buffer_stats();
+            let (lanes_active, lanes_retiring) = net.lane_counts();
+            let rec = S_RECONNECTS.load(Ordering::Relaxed);
+            let direct_slots = S_DIRECTS.load(Ordering::Relaxed);
+            if let Ok(mut g) = S_DIAG_JSON.lock() {
+                *g = format!(
+                    "{{\"peak_buf\":{},\"backpressure\":{},\"lanes_active\":{},\"lanes_retiring\":{},\"reconnects\":{},\"direct_slots\":{},\"tun_wait\":{}}}",
+                    peak_buf,
+                    bp_events,
+                    lanes_active,
+                    lanes_retiring,
+                    rec,
+                    direct_slots,
+                    tun_pending.len(),
+                );
+            }
         }
         {
             let st = conns[0].stats();
@@ -1632,6 +1664,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
                 None => {}
                 Some(Ok(())) => {
                     log("session reconnected (background)");
+                    S_RECONNECTS.fetch_add(1, Ordering::Relaxed);
                     for c in conns.iter_mut() { c.ping(); }
                 }
                 Some(Err(e)) => log(&format!("reconnect: {e}")),
@@ -1713,6 +1746,26 @@ mod jni_api {
         };
         let out = format!("{{\"verdict\":\"{verdict}\"}}");
         env.new_string(out)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    }
+
+    /// Rule diagnostics: duplicate and malformed lines in the rules text
+    /// (with the same `collect_rules` expansion the core applies), for the
+    /// rule editor's "为什么生效/重复规则" banner.
+    #[no_mangle]
+    pub extern "system" fn Java_dev_yamabiko_rust_RustTunnel_nativeRulesDiag(
+        mut env: JNIEnv,
+        _class: JClass,
+        rules: JString,
+    ) -> jstring {
+        let rules_text: String = env
+            .get_string(&rules)
+            .map(|s| s.into())
+            .unwrap_or_default();
+        let all = collect_rules(&rules_text);
+        let set = tsubasa_core::rules::RuleSet::parse(&all);
+        env.new_string(set.diagnostics_json())
             .map(|s| s.into_raw())
             .unwrap_or(std::ptr::null_mut())
     }

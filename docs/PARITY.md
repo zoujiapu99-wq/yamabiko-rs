@@ -61,7 +61,7 @@
 | 通道路由（通道→节点）、新建/删除通道 | ✅ | v0.8.0：分流页新建通道 → 选节点；规则走向可选通道；Rust 每个通道独立 Tunnel/Conn，NetStack 按 lane 分流 TCP；已验证定向到指定通道后出口按该通道生效（节点名与出口地址不写入文档） |
 | 规则包（10 个列表）与更新、国内网段 | ✅ | v0.4.9 起自定义规则集（`custom_rule_sets.dart`）支持按 URL 自动拉取并作为 `@file` 注入；内置 10 列表仍按 manifest 日更，v0.9.0 记为完成 |
 | 最近判定 | ✅ | v0.3.0：核心 `decisions_json` 环形缓冲 64 条，分流页卡片显示域名/地址/路由/时间 |
-| 域名查询（查这个域名走哪条路） | ✅ | v0.2.5：分流页「域名查询」输入框 → JNI `nativeTryName`（手动规则 + 规则包）返回 direct/proxy/block；未命中提示按地址/家乡国家网段判定 |
+| 域名查询（查这个域名走哪条路） | ✅ | v0.2.5：分流页「域名查询」输入框 → JNI `nativeTryName`（手动规则 + 规则包）返回 direct/proxy/block；未命中提示按地址/家乡国家网段判定。最近判定列表带 `rule_kind`/`rule_value`/`rule_line`（规则命中解释）；规则编辑器显示重复与格式错误行号（android `nativeRulesDiag` / iOS `ym_rules_diag`） |
 | 实时连接列表 | ✅ | v0.3.0：核心 `flow_json` 暴露 host/target/route/tx/rx/age，分流页卡片 |
 | 按应用代理（不启用 / 仅选中 / 排除选中，搜索、清空） | ✅ | Kotlin VpnService `addAllowedApplication` / `addDisallowedApplication`；改动重连后生效 |
 
@@ -106,7 +106,7 @@
 
 ## 0.2.5 新增（续做 trial 其余能力）
 
-- **多路径核心**：`Conn::open_paths` 为节点 paths 建 N 条 QUIC-look 流路径（同一会话 PSK，非流层多路复用）。每条维护 `PathState { id, sends, recvs, acked, rtt_ms, loss, weight }`；DATA/FRAG 帧以最近 ACK 延迟加权选路，ACK 从对应路径回传并更新 RTT；KEEPALIVE 轮询每条路径；stats JSON 新增 `paths:[{id, latency_ms, loss, sent, recv, active}]`（`active = recv>0`）。仪表盘「多路径轨道」从 stats 的 paths 数组渲染全部轨道（活跃/待命/延迟/丢包），不再固定 1 条。
+- **多路径核心**：`Conn::open_paths` 为节点 paths 建 N 条 QUIC-look 流路径（同一会话 PSK，非流层多路复用）。每条维护 `PathState { id, sends, recvs, acked, rtt_ms, loss, weight }`；DATA/FRAG 帧按「丢包 <20% 的存活路径优先 + 轮询」选路（`tunnel.rs::choose_path`，两遍扫描零分配；不按 RTT 加权，文档此前描述与实现不符已更正），ACK 从对应路径回传并更新 RTT；KEEPALIVE 轮询每条路径；stats JSON 新增 `paths:[{id, latency_ms, loss, sent, recv, active}]`（`active = recv>0`）。仪表盘「多路径轨道」从 stats 的 paths 数组渲染全部轨道（活跃/待命/延迟/丢包），不再固定 1 条。
 - **首包域名嗅探 + 显式规则**：`rules.rs`（RuleSet：后缀/精确/关键词/IPv4 CIDR，HashMap + 后缀标签递增匹配 + CIDR 线性）；`netstack` 在路由前缓存首包：TLS ClientHello SNI（解析 record/handshake/ext）、HTTP Host 头、DNS-over-TCP 问题名；TLS/HTTP/DNS 端口等到名字或 600 ms，其余端口按地址直接判。显式规则命中优先（直连 → `direct::dial`；隧道 → stream；拦截 → `sock.abort()`），否则落回家乡国家网段 / 全局模式。
 - **规则包**：App `refreshRulesPack` 下载 manifest 与 10 份列表，按 `+.` 后缀 / 裸域精确转 `kind|value|verdict` 行，写到 `files/rules_pack.txt`（按 `@path` 传给 JNI，`collect_rules` 读入，不经过 MethodChannel；94 ms 解析 352,694 条）。分流页可手动更新；JNI 校验规则日志显示条数与解析耗时。
 - **域名查询**：JNI `nativeTryName(rules, host)` 用同一 RuleSet 判手动+规则包，返回 direct/proxy/block；分流页「域名查询」卡展示。
