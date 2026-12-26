@@ -239,6 +239,18 @@ pub struct Session {
     join: Option<JoinHandle<()>>,
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(j) = self.join.take() {
+            // The loop polls the stop flag every round (<= 1 s idle, 10 ms
+            // active), so the join is short. `nativeStop` on a worker thread
+            // never blocks the Android main thread.
+            let _ = j.join();
+        }
+    }
+}
+
 #[cfg(target_os = "android")]
 fn log(msg: &str) {
     use std::ffi::CString;
@@ -383,6 +395,138 @@ fn scan_adjacent_port(server: &str, psk: [u8; 32], sni: &str) -> Option<String> 
         .filter(|(ms, _)| *ms < u64::MAX)
         .min_by_key(|(ms, _)| *ms)
         .map(|(_, c)| c)
+}
+
+/// The whole native config in one struct: the JNI boundary carries one JSON
+/// string instead of 15 positional arguments (Kotlin has two shells with
+/// different parameter lists — a positional mismatch there was a startup
+/// crash; JSON makes a missing field default instead of shifting every arg).
+#[derive(Clone)]
+struct TunCfg {
+    server: String,
+    password: String,
+    sni: String,
+    split: String,
+    tun_addr: String,
+    domestic: String,
+    paths: usize,
+    rules_text: String,
+    fallback: String,
+    lanes_text: String,
+    mtu: usize,
+    fec: bool,
+    look: String,
+    transport: String,
+}
+
+impl Default for TunCfg {
+    fn default() -> Self {
+        TunCfg {
+            server: String::new(),
+            password: String::new(),
+            sni: "www.cloudflare.com".into(),
+            split: "rule".into(),
+            tun_addr: String::new(),
+            domestic: "cn".into(),
+            paths: 1,
+            rules_text: String::new(),
+            fallback: String::new(),
+            lanes_text: String::new(),
+            mtu: 1380,
+            fec: true,
+            look: "quic".into(),
+            transport: "auto".into(),
+        }
+    }
+}
+
+/// Minimal parser for the flat JSON object the Kotlin shells hand over to
+/// `nativeStartJson` / `nativeHotSwitchJson`. Reads string, number and bool
+/// values only; a missing key keeps its default and a malformed document
+/// yields the defaults (never panics).
+fn parse_tun_cfg(json: &str) -> TunCfg {
+    let mut cfg = TunCfg::default();
+    if let Some(v) = json_str(json, "server") { cfg.server = v; }
+    if let Some(v) = json_str(json, "password") { cfg.password = v; }
+    if let Some(v) = json_str(json, "sni") { if !v.trim().is_empty() { cfg.sni = v; } }
+    if let Some(v) = json_str(json, "split") { if !v.trim().is_empty() { cfg.split = v; } }
+    if let Some(v) = json_str(json, "tunAddr") { cfg.tun_addr = v; }
+    if let Some(v) = json_str(json, "domestic") { cfg.domestic = v; }
+    if let Some(v) = json_str(json, "rules") { cfg.rules_text = v; }
+    if let Some(v) = json_str(json, "fallback") { cfg.fallback = v; }
+    if let Some(v) = json_str(json, "lanes") { cfg.lanes_text = v; }
+    if let Some(v) = json_str(json, "look") { cfg.look = v; }
+    if let Some(v) = json_str(json, "transport") { cfg.transport = v; }
+    if let Some(v) = json_str(json, "paths") { if let Ok(n) = v.parse::<usize>() { cfg.paths = n.max(1); } }
+    if let Some(v) = json_str(json, "mtu") { if let Ok(n) = v.parse::<usize>() { cfg.mtu = n.max(576); } }
+    if let Some(v) = json_str(json, "fec") { cfg.fec = v != "false" && v != "0"; }
+    cfg
+}
+
+/// One string/number/bool field of a flat JSON object. Keys are matched as
+/// `"key":` exactly; nested objects are not supported (the shells send flat).
+fn json_str(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let bytes = json.as_bytes();
+    let mut pos = 0usize;
+    loop {
+        let at = json[pos..].find(&needle)? + pos;
+        pos = at + needle.len();
+        let before_ok = at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+        let mut j = pos;
+        while j < bytes.len() && (bytes[j] as char).is_ascii_whitespace() { j += 1; }
+        if j < bytes.len() && bytes[j] == b':' && before_ok {
+            j += 1;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_whitespace() { j += 1; }
+            if j >= bytes.len() { return None; }
+            if bytes[j] == b'"' {
+                let mut out = String::from_utf8_lossy(&[]).to_string();
+                out.clear();
+                j += 1;
+                let mut esc = false;
+                while j < bytes.len() {
+                    let c = bytes[j];
+                    if esc {
+                        match c {
+                            b'n' => out.push('\n'),
+                            b't' => out.push('\t'),
+                            b'r' => out.push('\r'),
+                            b'u' => {
+                                // \uXXXX: 4 hex digits follow
+                                if j + 4 < bytes.len() {
+                                    if let Ok(hex) = u32::from_str_radix(&json[j + 1..j + 5], 16) {
+                                        if let Some(ch) = char::from_u32(hex) { out.push(ch); }
+                                    }
+                                    j += 4;
+                                }
+                            }
+                            other => out.push(other as char),
+                        }
+                        esc = false;
+                    } else if c == b'\\' {
+                        esc = true;
+                    } else if c == b'"' {
+                        return Some(out);
+                    } else if c >= 0x80 {
+                        // UTF-8 multibyte: copy the full character
+                        let rest = &json[j..];
+                        let ch = rest.chars().next().unwrap_or('?');
+                        out.push(ch);
+                        j += ch.len_utf8();
+                        continue;
+                    } else {
+                        out.push(c as char);
+                    }
+                    j += 1;
+                }
+                return None;
+            }
+            let start = j;
+            while j < bytes.len() && bytes[j] != b',' && bytes[j] != b'}' && bytes[j] != b' ' && bytes[j] != b'\n' { j += 1; }
+            return Some(json[start..j].to_string());
+        }
+        if pos >= json.len() { return None; }
+    }
 }
 
 #[derive(Clone)]
@@ -565,29 +709,30 @@ fn connect_for_hot(
     Err(last_err)
 }
 
-fn run_tun(
-    fd: RawFd,
-    server: &str,
-    password: &str,
-    sni: &str,
-    split: &str,
-    tun_addr: &str,
-    domestic: &str,
-    paths: usize,
-    rules_text: &str,
-    fallback: &str,
-    lanes_text: &str,
-    mtu: usize,
-    fec: bool,
-    look: &str,
-    transport: &str,
-    stop: Arc<AtomicBool>,
-) {
+/// Run the tunnel loop for one native session. `cfg` carries every start
+/// parameter (parsed from the JSON `nativeStartJson` receives); the loop
+/// runs until `stop` is set or the TUN goes away.
+fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
     use std::time::Instant as StdInstant;
     use tsubasa_core::names;
     use tsubasa_core::netstack::{NetStack, RouteCfg};
     use tsubasa_core::rules::RuleSet;
     use tsubasa_core::stream::{Config as StreamConfig, Conn};
+
+    let server: &str = &cfg.server;
+    let password: &str = &cfg.password;
+    let sni: &str = &cfg.sni;
+    let split: &str = &cfg.split;
+    let tun_addr: &str = &cfg.tun_addr;
+    let domestic: &str = &cfg.domestic;
+    let paths: usize = cfg.paths;
+    let rules_text: &str = &cfg.rules_text;
+    let fallback: &str = &cfg.fallback;
+    let lanes_text: &str = &cfg.lanes_text;
+    let mtu: usize = cfg.mtu;
+    let fec: bool = cfg.fec;
+    let look: &str = &cfg.look;
+    let transport: &str = &cfg.transport;
 
     reset_stats();
     S_SWITCHING.store(false, Ordering::Relaxed);
@@ -1404,6 +1549,35 @@ fn run_tun(
     log("tunnel stopped");
 }
 
+/// Queue a hot switch: fills the same `HotCfg` the loop polls and sets the
+/// switching flags. Both the JSON and the positional JNI entry points call
+/// this so behaviour is identical.
+fn queue_hot(cfg: TunCfg) {
+    let lanes_text = cfg.lanes_text.clone();
+    let hot = HotCfg {
+        server: cfg.server,
+        psk: tsubasa_core::crypto::derive_psk(cfg.password.as_bytes()),
+        sni: cfg.sni,
+        split: cfg.split,
+        domestic: cfg.domestic,
+        paths: cfg.paths.max(1),
+        rules_text: cfg.rules_text,
+        lanes: parse_lanes(&lanes_text),
+        lanes_text,
+        fallback: cfg.fallback,
+        look: cfg.look,
+        transport: cfg.transport,
+        fec: cfg.fec,
+    };
+    if let Ok(mut g) = HOT.lock() {
+        *g = Some(hot);
+    }
+    S_SWITCHING.store(true, Ordering::Relaxed);
+    if let Ok(mut g) = S_SWITCH_ERROR.lock() {
+        *g = None;
+    }
+}
+
 #[cfg(target_os = "android")]
 mod jni_api {
     use super::*;
@@ -1501,6 +1675,30 @@ mod jni_api {
         mut env: JNIEnv,
         _class: JClass,
         fd: jint,
+        cfg_json: JString,
+    ) -> jlong {
+        let json: String = env.get_string(&cfg_json).map(|s| s.into()).unwrap_or_default();
+        let cfg = parse_tun_cfg(&json);
+        let stop = Arc::new(AtomicBool::new(false));
+        let st = stop.clone();
+        let join = std::thread::spawn(move || {
+            run_tun(fd, &cfg, st);
+        });
+        let h = Box::new(Session {
+            stop,
+            join: Some(join),
+        });
+        Box::into_raw(h) as jlong
+    }
+
+    /// Start from the legacy positional argument list (the 15-argument
+    /// Kotlin shell). Kept so old shells keep working: builds the same
+    /// TunCfg the JSON entry point does.
+    #[no_mangle]
+    pub extern "system" fn Java_dev_yamabiko_rust_RustTunnel_nativeStartArgs(
+        mut env: JNIEnv,
+        _class: JClass,
+        fd: jint,
         server: JString,
         password: JString,
         sni: JString,
@@ -1516,60 +1714,33 @@ mod jni_api {
         look: JString,
         transport: JString,
     ) -> jlong {
-        let server: String = env
-            .get_string(&server)
-            .map(|s| s.into())
-            .unwrap_or_default();
-        let password: String = env
-            .get_string(&password)
-            .map(|s| s.into())
-            .unwrap_or_default();
-        let sni: String = env.get_string(&sni).map(|s| s.into()).unwrap_or_default();
-        let split: String = env
-            .get_string(&split)
-            .map(|s| s.into())
-            .unwrap_or_else(|_| "rule".to_string());
-        let tun_addr: String = env
-            .get_string(&tun_addr)
-            .map(|s| s.into())
-            .unwrap_or_default();
-        let rules: String = env
-            .get_string(&rules)
-            .map(|s| s.into())
-            .unwrap_or_default();
-        let fallback: String = env
-            .get_string(&fallback)
-            .map(|s| s.into())
-            .unwrap_or_default();
-        let lanes: String = env
-            .get_string(&lanes)
-            .map(|s| s.into())
-            .unwrap_or_default();
-        let domestic: String = env
-            .get_string(&domestic)
-            .map(|s| s.into())
-            .unwrap_or_else(|_| "cn".to_string());
-        let look: String = env
-            .get_string(&look)
-            .map(|s| s.into())
-            .unwrap_or_else(|_| "quic".to_string());
-        let transport: String = env
-            .get_string(&transport)
-            .map(|s| s.into())
-            .unwrap_or_else(|_| "auto".to_string());
+        let get = |env: &mut JNIEnv, s: JString| -> String {
+            env.get_string(&s).map(|v| v.into()).unwrap_or_default()
+        };
+        let mut cfg = TunCfg::default();
+        cfg.server = get(&mut env, server);
+        cfg.password = get(&mut env, password);
+        let sni = get(&mut env, sni);
+        if !sni.trim().is_empty() { cfg.sni = sni; }
+        let split = get(&mut env, split);
+        if !split.trim().is_empty() { cfg.split = split; }
+        cfg.tun_addr = get(&mut env, tun_addr);
+        let domestic = get(&mut env, domestic);
+        if !domestic.trim().is_empty() { cfg.domestic = domestic; }
+        cfg.paths = paths.max(1) as usize;
+        cfg.rules_text = get(&mut env, rules);
+        cfg.fallback = get(&mut env, fallback);
+        cfg.lanes_text = get(&mut env, lanes);
+        cfg.mtu = mtu.max(576) as usize;
+        cfg.fec = fec != 0;
+        cfg.look = get(&mut env, look);
+        cfg.transport = get(&mut env, transport);
         let stop = Arc::new(AtomicBool::new(false));
         let st = stop.clone();
         let join = std::thread::spawn(move || {
-            run_tun(
-                fd, &server, &password, &sni, &split, &tun_addr, &domestic,
-                paths.max(1) as usize, &rules, &fallback, &lanes,
-                mtu.max(576) as usize, fec != 0, &look, &transport, st,
-            )
+            run_tun(fd, &cfg, st);
         });
-        let h = Box::new(Session {
-            stop,
-            join: Some(join),
-        });
+        let h = Box::new(Session { stop, join: Some(join) });
         Box::into_raw(h) as jlong
     }
 
@@ -1578,6 +1749,27 @@ mod jni_api {
     /// flows stay on the old tunnel while the new primary/lanes handshake.
     #[no_mangle]
     pub extern "system" fn Java_dev_yamabiko_rust_RustTunnel_nativeHotSwitch(
+        mut env: JNIEnv,
+        _class: JClass,
+        handle: jlong,
+        cfg_json: JString,
+    ) -> jboolean {
+        if handle == 0 {
+            return 0;
+        }
+        let json: String = env.get_string(&cfg_json).map(|s| s.into()).unwrap_or_default();
+        let cfg = parse_tun_cfg(&json);
+        if cfg.server.is_empty() || cfg.password.is_empty() {
+            return 0;
+        }
+        queue_hot(cfg);
+        1
+    }
+
+    /// Legacy positional hot switch (same argument order as the old 15-arg
+    /// start minus fd/tun_addr/mtu), kept for old Kotlin shells.
+    #[no_mangle]
+    pub extern "system" fn Java_dev_yamabiko_rust_RustTunnel_nativeHotSwitchArgs(
         mut env: JNIEnv,
         _class: JClass,
         handle: jlong,
@@ -1597,63 +1789,29 @@ mod jni_api {
         if handle == 0 {
             return 0;
         }
-        let server: String = env.get_string(&server).map(|s| s.into()).unwrap_or_default();
-        let pw: String = env
-            .get_string(&password)
-            .map(|s| s.into())
-            .unwrap_or_default();
-        if server.is_empty() || pw.is_empty() {
+        let get = |env: &mut JNIEnv, s: JString| -> String {
+            env.get_string(&s).map(|v| v.into()).unwrap_or_default()
+        };
+        let mut cfg = TunCfg::default();
+        cfg.server = get(&mut env, server);
+        cfg.password = get(&mut env, password);
+        let sni = get(&mut env, sni);
+        if !sni.trim().is_empty() { cfg.sni = sni; }
+        let split = get(&mut env, split);
+        if !split.trim().is_empty() { cfg.split = split; }
+        let domestic = get(&mut env, domestic);
+        if !domestic.trim().is_empty() { cfg.domestic = domestic; }
+        cfg.paths = paths.max(1) as usize;
+        cfg.rules_text = get(&mut env, rules);
+        cfg.fallback = get(&mut env, fallback);
+        cfg.lanes_text = get(&mut env, lanes);
+        cfg.fec = fec != 0;
+        cfg.look = get(&mut env, look);
+        cfg.transport = get(&mut env, transport);
+        if cfg.server.is_empty() || cfg.password.is_empty() {
             return 0;
         }
-        let sni: String = env
-            .get_string(&sni)
-            .map(|s| s.into())
-            .unwrap_or_else(|_| "www.cloudflare.com".to_string());
-        let split: String = env
-            .get_string(&split)
-            .map(|s| s.into())
-            .unwrap_or_else(|_| "rule".to_string());
-        let domestic: String = env
-            .get_string(&domestic)
-            .map(|s| s.into())
-            .unwrap_or_else(|_| "cn".to_string());
-        let rules_text: String = env.get_string(&rules).map(|s| s.into()).unwrap_or_default();
-        let fallback: String = env.get_string(&fallback).map(|s| s.into()).unwrap_or_default();
-        let lanes_text: String = env.get_string(&lanes).map(|s| s.into()).unwrap_or_default();
-        let look: String = env
-            .get_string(&look)
-            .map(|s| s.into())
-            .unwrap_or_else(|_| "quic".to_string());
-        let transport: String = env
-            .get_string(&transport)
-            .map(|s| s.into())
-            .unwrap_or_else(|_| "auto".to_string());
-        let cfg = HotCfg {
-            server,
-            psk: tsubasa_core::crypto::derive_psk(pw.as_bytes()),
-            sni: if sni.trim().is_empty() {
-                "www.cloudflare.com".into()
-            } else {
-                sni
-            },
-            split,
-            domestic,
-            paths: paths.max(1) as usize,
-            rules_text,
-            lanes: parse_lanes(&lanes_text),
-            lanes_text,
-            fallback,
-            look,
-            transport,
-            fec: fec != 0,
-        };
-        if let Ok(mut g) = HOT.lock() {
-            *g = Some(cfg);
-        }
-        S_SWITCHING.store(true, Ordering::Relaxed);
-        if let Ok(mut g) = S_SWITCH_ERROR.lock() {
-            *g = None;
-        }
+        queue_hot(cfg);
         1
     }
 

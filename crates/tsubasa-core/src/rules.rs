@@ -127,13 +127,106 @@ impl RuleSet {
         None
     }
 
-    /// The first matching IP-CIDR rule for an IPv4 destination.
+    /// The first matching IP-CIDR rule for an IPv4 destination. Order is
+    /// the order of the rule text; the most specific prefix wins only when
+    /// it comes first, matching the "first match" semantics of the pack.
     pub fn ipv4(&self, ip: Ipv4Addr) -> Option<Action> {
         let a = u32::from(ip);
         self.cidrs
             .iter()
             .find(|(net, mask, _)| a & *mask == *net)
             .map(|(_, _, action)| *action)
+    }
+
+    /// The first matching IP-CIDR rule for an IPv4 destination with the
+    /// rule's index and text value, for the rule-trace view.
+    fn ipv4_trace(&self, ip: Ipv4Addr) -> Option<(usize, u8, Action)> {
+        let a = u32::from(ip);
+        self.cidrs.iter().enumerate().find_map(|(i, (net, mask, action))| {
+            if a & *mask == *net {
+                Some((i, mask.count_ones() as u8, *action))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Explain why `host` (and its destination address when known) routes
+    /// the way it does: which rule kind and value matched, and the action.
+    /// `None` when only the country / default route applies.
+    pub fn trace_domain(&self, host: &str) -> Option<RuleTrace> {
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if let Some(a) = self.exact.get(&host) {
+            return Some(RuleTrace {
+                kind: Kind::Exact,
+                value: host.clone(),
+                action: *a,
+            });
+        }
+        let mut cur = host.as_str();
+        loop {
+            if let Some(a) = self.suffix.get(cur) {
+                return Some(RuleTrace {
+                    kind: Kind::Suffix,
+                    value: cur.to_string(),
+                    action: *a,
+                });
+            }
+            match cur.find('.') {
+                Some(i) => cur = &cur[i + 1..],
+                None => break,
+            }
+        }
+        for (k, a) in &self.keywords {
+            if host.contains(k.as_str()) {
+                return Some(RuleTrace {
+                    kind: Kind::Keyword,
+                    value: k.clone(),
+                    action: *a,
+                });
+            }
+        }
+        None
+    }
+
+    /// Explain the IP-CIDR rule that matches `ip`, if any.
+    pub fn trace_ipv4(&self, ip: Ipv4Addr) -> Option<RuleTrace> {
+        let (_, prefix, action) = self.ipv4_trace(ip)?;
+        Some(RuleTrace {
+            kind: Kind::Cidr,
+            value: format!("{ip}/{prefix}"),
+            action,
+        })
+    }
+}
+
+/// One rule-match answer for the rule-trace UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleTrace {
+    pub kind: Kind,
+    pub value: String,
+    pub action: Action,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Suffix => "suffix",
+            Kind::Exact => "exact",
+            Kind::Keyword => "keyword",
+            Kind::Cidr => "cidr",
+        }
+    }
+}
+
+impl Action {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Action::Direct => "direct",
+            Action::Tunnel => "proxy",
+            Action::Block => "block",
+            Action::Lane(_) => "lane",
+        }
     }
 }
 
@@ -382,5 +475,26 @@ mod tests {
             Sniff::Done(Some(h)) => assert_eq!(h, "example.net"),
             other => panic!("no sni: {}", matches!(other, Sniff::NeedMore)),
         }
+    }
+    #[test]
+    fn trace_reports_exact_suffix_keyword_cidr() {
+        let set = RuleSet::parse("exact|a.com|direct\nsuffix|b.com|proxy\nkeyword|track|block\ncidr|10.1.0.0/16|direct\n");
+        let t = set.trace_domain("A.com.").unwrap();
+        assert_eq!((t.kind, t.value.as_str(), t.action), (Kind::Exact, "a.com", Action::Direct));
+        let t = set.trace_domain("x.y.b.com").unwrap();
+        assert_eq!((t.kind, t.value.as_str(), t.action), (Kind::Suffix, "b.com", Action::Tunnel));
+        let t = set.trace_domain("tracker.example").unwrap();
+        assert_eq!((t.kind, t.value.as_str(), t.action), (Kind::Keyword, "track", Action::Block));
+        assert!(set.trace_domain("other.org").is_none());
+        let t = set.trace_ipv4(Ipv4Addr::new(10, 1, 7, 9)).unwrap();
+        assert_eq!((t.kind, t.action), (Kind::Cidr, Action::Direct));
+        assert_eq!(t.value, "10.1.7.9/16");
+        assert!(set.trace_ipv4(Ipv4Addr::new(10, 2, 0, 1)).is_none());
+    }
+
+    #[test]
+    fn cidr_first_match_wins() {
+        let set = RuleSet::parse("cidr|10.0.0.0/8|proxy\ncidr|10.1.0.0/16|direct\n");
+        assert_eq!(set.ipv4(Ipv4Addr::new(10, 1, 2, 3)), Some(Action::Tunnel));
     }
 }

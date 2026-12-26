@@ -717,6 +717,36 @@ impl Conn {
         Some(buf)
     }
 
+    /// Read at most `max` bytes of stream `id`'s delivered data into `out`
+    /// and return how many were moved. Flow control: only the moved bytes
+    /// count as consumed (the stream's window reopens by that amount), so a
+    /// caller that cannot buffer yet simply passes `max = 0` and the far end
+    /// stops sending — the old `read()` emptied and marked consumed the whole
+    /// read queue regardless of how many bytes the app could accept.
+    pub fn read_into(&mut self, id: u64, max: usize, out: &mut Vec<u8>) -> usize {
+        if max == 0 {
+            return 0;
+        }
+        let Some(s) = self.streams.get(&id).cloned() else {
+            return 0;
+        };
+        let mut sb = s.borrow_mut();
+        if sb.read_q.is_empty() {
+            return 0;
+        }
+        let want = max.min(sb.read_q.len());
+        let mut buf = vec![0u8; want];
+        let got = sb.read_q.read(&mut buf);
+        if got == 0 {
+            return 0;
+        }
+        if !sb.reset_recv && !sb.reset_sent {
+            sb.consumed += got as u64;
+        }
+        out.extend_from_slice(&buf[..got]);
+        got
+    }
+
     /// Close the connection: every stream fails with Closed.
     pub fn close(&mut self) {
         if self.closed {

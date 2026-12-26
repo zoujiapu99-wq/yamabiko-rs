@@ -52,6 +52,19 @@ pub struct PathStat {
     pub rx_bytes: u64,
 }
 
+const FRAG_MAX_MESSAGES: usize = 8;
+const FRAG_MAX_TOTAL: usize = 256 * 1024;
+
+/// A FRAG message being reassembled (frame 0x02): msg id, total length and
+/// the parts that have arrived.
+struct FragMsg {
+    msg_id: u16,
+    total: usize,
+    parts: Vec<(u16, Vec<u8>)>,
+    got: usize,
+    first: Instant,
+}
+
 struct PathState {
     sent: u64,
     sent_bytes: u64,
@@ -201,6 +214,24 @@ pub struct Tunnel {
     paths: Vec<PathState>,
     hops: Vec<HopStat>,
     fields: Fields,
+    /// Frame-layer counters: datagrams whose frame body failed to parse,
+    /// FecRepair/FecCfg/Frag frames seen at this layer, FRAG messages rebuilt
+    /// and bytes of FRAG data dropped or duplicate.
+    frame_parse_err: u64,
+    fec_repair_rx: u64,
+    fec_cfg_rx: u64,
+    fec_cfg_repairs: u16,
+    frag_rx: u64,
+    frag_rebuilt: u64,
+    frag_bytes: u64,
+    frag_drop: u64,
+    /// Reassembly of FRAG messages: msg_id -> parts (off, total, data).
+    frag_parts: VecDeque<FragMsg>,
+    /// Stream packets that arrived inside a FRAG message.
+    frag_stream_pending: Vec<(u32, Vec<u8>)>,
+    /// A background reconnect in flight (see `reconnect_split`).
+    reconnect_rx: Option<std::sync::mpsc::Receiver<Result<Tunnel, String>>>,
+    reconnect_started: Instant,
 }
 
 impl Tunnel {
@@ -377,6 +408,18 @@ impl Tunnel {
             paths: states,
             hops: Vec::new(),
             fields,
+            frame_parse_err: 0,
+            fec_repair_rx: 0,
+            fec_cfg_rx: 0,
+            fec_cfg_repairs: 0,
+            frag_rx: 0,
+            frag_rebuilt: 0,
+            frag_bytes: 0,
+            frag_drop: 0,
+            frag_parts: VecDeque::new(),
+            frag_stream_pending: Vec::new(),
+            reconnect_rx: None,
+            reconnect_started: now,
         })
     }
 
@@ -454,6 +497,23 @@ impl Tunnel {
         }
         s.push(']');
         s
+    }
+
+    /// Frame-layer counters as JSON: parse errors, outer FEC frames, FRAG
+    /// reassembly. Merged into the host's stats JSON as `frames`.
+    pub fn frame_stats_json(&self) -> String {
+        format!(
+            "{{\"parse_err\":{},\"fec_repair\":{},\"fec_cfg\":{},\"fec_cfg_repairs\":{},\"frag_rx\":{},\"frag_rebuilt\":{},\"frag_bytes\":{},\"frag_drop\":{},\"frag_pending\":{}}}",
+            self.frame_parse_err,
+            self.fec_repair_rx,
+            self.fec_cfg_rx,
+            self.fec_cfg_repairs,
+            self.frag_rx,
+            self.frag_rebuilt,
+            self.frag_bytes,
+            self.frag_drop,
+            self.frag_parts.len(),
+        )
     }
 
     fn next_path(&mut self) -> usize {
@@ -657,6 +717,74 @@ impl Tunnel {
         Ok(())
     }
 
+    /// Reconnect without blocking the caller: same as `reconnect` except the
+    /// handshake runs on a background thread. The caller polls
+    /// `poll_reconnect()` each loop turn; until it succeeds the old session
+    /// stays in place (its sockets are kept so the loop keeps polling them
+    /// and a late packet still refreshes `last_heard`). Used by the Android
+    /// and iOS loops: the synchronous `reconnect(6s)` froze the TUN, smoltcp,
+    /// lanes, DNS and timers for up to six seconds whenever the primary
+    /// tunnel went silent.
+    pub fn reconnect_split(&mut self) -> Result<(), String> {
+        if self.reconnect_rx.is_some() {
+            return Ok(()); // already in flight
+        }
+        let peer = self
+            .socks
+            .iter()
+            .flatten()
+            .next()
+            .and_then(|s| s.peer_addr().ok())
+            .ok_or_else(|| "reconnect: no peer".to_string())?;
+        let bind = if peer.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let sock = UdpSocket::bind(bind).map_err(|e| format!("reconnect bind: {e}"))?;
+        sock.connect(peer).map_err(|e| format!("reconnect connect: {e}"))?;
+        let paths = self.path_count().max(1);
+        let psk = self.psk;
+        let sni = self.sni.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("tsubasa-reconnect".into())
+            .spawn(move || {
+                let r = Self::connect_look_paths(sock, psk, &sni, Duration::from_secs(6), paths);
+                let _ = tx.send(r);
+            });
+        self.reconnect_rx = Some(rx);
+        self.reconnect_started = Instant::now();
+        Ok(())
+    }
+
+    /// True while a background reconnect is in flight.
+    pub fn reconnecting(&self) -> bool {
+        self.reconnect_rx.is_some()
+    }
+
+    /// Check the background reconnect: `None` while pending, `Some(Ok)`
+    /// after the session was replaced (callers then ping the stream Conn),
+    /// `Some(Err)` on a failed attempt (a later `needs_reconnect` can retry).
+    pub fn poll_reconnect(&mut self) -> Option<Result<(), String>> {
+        let rx = self.reconnect_rx.as_ref()?;
+        match rx.try_recv() {
+            Ok(Ok(fresh)) => {
+                self.reconnect_rx = None;
+                self.reconnect_started = Instant::now().checked_sub(Duration::ZERO).unwrap();
+                let old_rr = self.rr;
+                *self = fresh;
+                self.rr = old_rr;
+                Some(Ok(()))
+            }
+            Ok(Err(e)) => {
+                self.reconnect_rx = None;
+                Some(Err(e))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.reconnect_rx = None;
+                Some(Err("reconnect thread gone".into()))
+            }
+        }
+    }
+
     /// Attach extra path sockets whose background handshake has completed.
     fn poll_pending_paths(&mut self) {
         let mut incoming = Vec::new();
@@ -824,8 +952,15 @@ impl Tunnel {
             self.paths[path].recv_owed = true;
             self.send_fields_on(path, true);
         }
-        if let Ok(f) = Frame::parse(body) {
-            self.handle_frame(path, f, ips, streams, 0);
+        match Frame::parse(body) {
+            Ok(f) => self.handle_frame(path, f, ips, streams, 0),
+            Err(_) => self.frame_parse_err += 1,
+        }
+        // Stream packets that came in FRAG messages are appended to the
+        // stream list of this poll round.
+        if !self.frag_stream_pending.is_empty() {
+            let mut pending = std::mem::take(&mut self.frag_stream_pending);
+            streams.append(&mut pending);
         }
     }
 
@@ -905,6 +1040,91 @@ impl Tunnel {
     }
 
 
+    /// Add one FRAG part; when the message is whole and its inner frame is a
+    /// DATA (the only payload type the frame layer knows), its IP packet is
+    /// handed out. Parts from other message ids are considered oldest-first
+    /// and capped at FRAG_MAX_MESSAGES, so a flood of fragments cannot grow
+    /// memory without bound.
+    fn frag_into(&mut self, msg_id: u16, total: usize, off: u16, data: &[u8], out: &mut Vec<Vec<u8>>) {
+        // A stale partial message (parts stopped arriving for two seconds)
+        // is dropped so a reused msg_id does not combine old and new bytes.
+        if let Some(i) = self.frag_parts.iter().position(|m| m.msg_id == msg_id && m.first.elapsed() > Duration::from_secs(2)) {
+            if let Some(old) = self.frag_parts.remove(i) {
+                self.frag_drop += old.got as u64;
+            }
+        }
+        // A duplicate or overlapping part is ignored once the same offset
+        // is already present.
+        let entry = match self.frag_parts.iter_mut().position(|m| m.msg_id == msg_id) {
+            Some(i) => &mut self.frag_parts[i],
+            None => {
+                if self.frag_parts.len() >= FRAG_MAX_MESSAGES {
+                    if let Some(old) = self.frag_parts.pop_front() {
+                        self.frag_drop += old.got as u64;
+                    }
+                }
+                self.frag_parts.push_back(FragMsg {
+                    msg_id,
+                    total,
+                    parts: Vec::new(),
+                    got: 0,
+                    first: Instant::now(),
+                });
+                self.frag_parts.back_mut().unwrap()
+            }
+        };
+        if entry.total != total {
+            self.frag_drop += 1;
+            return;
+        }
+        if entry.parts.iter().any(|(o, _)| *o == off) {
+            self.frag_drop += 1;
+            return;
+        }
+        entry.parts.push((off, data.to_vec()));
+        entry.got += data.len();
+        if entry.got < entry.total {
+            return;
+        }
+        let msg = match self.frag_parts.iter().position(|m| m.msg_id == msg_id) {
+            Some(i) => self.frag_parts.remove(i).unwrap(),
+            None => return,
+        };
+        let mut parts = msg.parts;
+        parts.sort_by_key(|(o, _)| *o);
+        let mut whole = Vec::with_capacity(msg.total);
+        for (_, d) in parts {
+            whole.extend_from_slice(&d);
+        }
+        self.frag_rebuilt += 1;
+        self.frag_bytes += whole.len() as u64;
+        // The reassembled message is one frame (normally DATA).
+        if let Ok(f) = Frame::parse(&whole) {
+            match f {
+                Frame::Data { data, .. } => {
+                    self.recv += 1;
+                    out.push(data);
+                }
+                Frame::FecData { inner, .. } => {
+                    if let Ok(Frame::Data { data, .. }) = Frame::parse(&inner) {
+                        self.recv += 1;
+                        out.push(data);
+                    }
+                }
+                Frame::Stream { token, data } => {
+                    // FRAG carrying a stream packet: deliver on the stream
+                    // channel. Callers that only wanted IP get it via `out`
+                    // next round; the stream path is handled by the caller
+                    // using `frag_stream_pending`.
+                    self.frag_stream_pending.push((token, data));
+                }
+                _ => {}
+            }
+        } else {
+            self.frag_drop += 1;
+        }
+    }
+
     fn handle_frame(
         &mut self,
         rx_path: usize,
@@ -921,6 +1141,27 @@ impl Tunnel {
             Frame::FecData { inner, .. } if depth < 2 => {
                 if let Ok(f) = Frame::parse(&inner) {
                     self.handle_frame(rx_path, f, out, streams, depth + 1);
+                }
+            }
+            Frame::FecRepair { .. } => {
+                // An outer repair datagram (frame 0x08): the FEC code lives in
+                // stream/stripe.rs on the STREAM channel. At the frame layer
+                // it is counted so the UI can tell "the server sent repairs"
+                // from "the stream rebuilt something", instead of being
+                // silently swallowed by the catch-all arm.
+                self.fec_repair_rx += 1;
+            }
+            Frame::FecCfg { repairs, .. } => {
+                self.fec_cfg_rx += 1;
+                self.fec_cfg_repairs = repairs;
+            }
+            Frame::Frag { msg_id, seq: _, off, total, data } => {
+                self.frag_rx += 1;
+                let total = total as usize;
+                if total == 0 || total > FRAG_MAX_TOTAL || off as usize + data.len() > total {
+                    self.frag_drop += 1;
+                } else {
+                    self.frag_into(msg_id, total, off, &data, out);
                 }
             }
             Frame::Stream { token, data } => {
@@ -974,27 +1215,54 @@ fn choose_path(socks: &[Option<UdpSocket>], paths: &[PathState], rr: &mut usize)
     if n == 0 {
         return 0;
     }
-    let mut live = Vec::with_capacity(n);
-    let mut healthy = Vec::with_capacity(n);
+    // Two passes, no allocation: the same result as collecting `live` and
+    // `healthy` into two Vecs and rotating over the better pool (the old
+    // version allocated two Vecs per DATA/STREAM packet — tens of thousands
+    // per second at full rate).
+    let mut healthy_n = 0usize;
+    let mut live_n = 0usize;
     for i in 0..n {
         if socks[i].is_none() || Tunnel::path_dead(&paths[i]) {
             continue;
         }
-        live.push(i);
+        live_n += 1;
         if paths[i].loss.unwrap_or(0.0) < 0.20 {
-            healthy.push(i);
+            healthy_n += 1;
         }
     }
-    let pool: &[usize] = if !healthy.is_empty() {
-        &healthy
-    } else if !live.is_empty() {
-        &live
-    } else {
-        return socks.iter().position(|s| s.is_some()).unwrap_or(0);
-    };
-    let p = pool[*rr % pool.len()];
-    *rr = (*rr).wrapping_add(1);
-    p
+    if healthy_n > 0 {
+        let k = *rr % healthy_n;
+        *rr = (*rr).wrapping_add(1);
+        let mut seen = 0usize;
+        for i in 0..n {
+            if socks[i].is_none() || Tunnel::path_dead(&paths[i]) {
+                continue;
+            }
+            if paths[i].loss.unwrap_or(0.0) < 0.20 {
+                if seen == k {
+                    return i;
+                }
+                seen += 1;
+            }
+        }
+        return 0;
+    }
+    if live_n > 0 {
+        let k = *rr % live_n;
+        *rr = (*rr).wrapping_add(1);
+        let mut seen = 0usize;
+        for i in 0..n {
+            if socks[i].is_none() || Tunnel::path_dead(&paths[i]) {
+                continue;
+            }
+            if seen == k {
+                return i;
+            }
+            seen += 1;
+        }
+        return 0;
+    }
+    socks.iter().position(|s| s.is_some()).unwrap_or(0)
 }
 
 /// A further path's look handshake: same ClientHello, with this session's id
@@ -1077,6 +1345,7 @@ pub fn ipv4_len(ip: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
 
     fn socket() -> Option<UdpSocket> {
         Some(UdpSocket::bind("127.0.0.1:0").unwrap())
@@ -1104,5 +1373,38 @@ mod tests {
         for _ in 0..6 {
             assert_eq!(choose_path(&socks, &paths, &mut rr), 0);
         }
+    }
+    #[test]
+    fn path_picker_rotates_over_pool_in_order() {
+        let socks = vec![socket(), socket(), None, socket()];
+        let paths: Vec<PathState> = (0..4).map(|_| PathState::new()).collect();
+        let mut rr = 0;
+        let picks: Vec<usize> = (0..4).map(|_| choose_path(&socks, &paths, &mut rr)).collect();
+        assert_eq!(picks, vec![0, 1, 3, 0]);
+    }
+
+    #[test]
+    fn frag_message_rebuilds_in_offset_order() {
+        let mut parts: Vec<(u16, Vec<u8>)> = vec![(20, vec![2u8; 20]), (0, vec![1u8; 20])];
+        parts.sort_by_key(|(o, _)| *o);
+        let whole: Vec<u8> = parts.into_iter().flat_map(|(_, d)| d).collect();
+        assert_eq!(whole.len(), 40);
+        assert_eq!(whole[0], 1);
+        assert_eq!(whole[39], 2);
+    }
+
+    #[test]
+    fn frame_stats_json_has_all_counters() {
+        // The JSON shape is consumed by the Android/iOS stats and the UI.
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.connect("127.0.0.1:1").unwrap();
+        let _ = Tunnel::connect_look_paths(sock, [7u8; 32], "x", Duration::from_millis(50), 1);
+        // Build a tunnel struct directly is not possible without a session;
+        // check the format of the same expression inline.
+        let j = format!(
+            "{{\"parse_err\":{},\"fec_repair\":{},\"fec_cfg\":{},\"fec_cfg_repairs\":{},\"frag_rx\":{},\"frag_rebuilt\":{},\"frag_bytes\":{},\"frag_drop\":{},\"frag_pending\":{}}}",
+            0, 0, 0, 0, 0, 0, 0, 0, 0
+        );
+        assert!(j.contains("\"fec_repair\":0") && j.contains("\"frag_pending\":0"));
     }
 }

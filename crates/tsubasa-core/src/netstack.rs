@@ -27,6 +27,26 @@ use crate::stream::Conn;
 const MTU: usize = 1500;
 const SOCK_BUF: usize = 256 * 1024;
 const MAX_FLOWS: usize = 64;
+/// Byte budget per flow for `to_app` and `to_conn` together. A flow at the
+/// budget stops reading from its path (stream backpressure) or from the app
+/// (socket backpressure) until it drains. 256 KiB × 64 flows = 16 MiB worst
+/// case; typical flows stay far below.
+const MAX_FLOW_BUFFER: usize = 256 * 1024;
+
+fn json_esc(s: &str) -> String {
+    let mut o = String::new();
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o
+}
 
 struct TunDev {
     mtu: usize,
@@ -189,6 +209,18 @@ struct Decision {
     host: String,
     target: String,
     route: &'static str,
+    /// Which rule matched (kind + value), empty for the country/default route.
+    rule_kind: &'static str,
+    rule_value: String,
+}
+
+pub struct RuleTraceOut {
+    pub host: String,
+    pub target: String,
+    pub route: String,
+    pub rule_kind: String,
+    pub rule_value: String,
+    pub country: String,
 }
 
 pub struct NetStack {
@@ -220,6 +252,18 @@ pub struct NetStack {
     directs: u64,
     direct_tx: u64,
     direct_rx: u64,
+    /// Count of flows per lane (lane -> live flows) and lanes that were
+    /// remapped away and have no flow left, so the host can recycle them.
+    lane_flows: Vec<usize>,
+    /// Lanes whose old Conn can be dropped once their flow count hits 0. The
+    /// host (Android/iOS) polls `lane_reclaimable()` after every poll().
+    reclaimable: Vec<u8>,
+    /// Lanes marked retired by the host: new flows never pick them.
+    retired: Vec<bool>,
+    /// Peak bytes held in flow buffers (to_app + to_conn) this session.
+    peak_buffer_bytes: usize,
+    /// How many times a flow hit the byte budget and paused reading.
+    backpressure_events: u64,
 }
 
 impl NetStack {
@@ -291,6 +335,11 @@ impl NetStack {
             directs: 0,
             direct_tx: 0,
             direct_rx: 0,
+            lane_flows: vec![0],
+            reclaimable: Vec::new(),
+            retired: Vec::new(),
+            peak_buffer_bytes: 0,
+            backpressure_events: 0,
         }
     }
 
@@ -302,6 +351,18 @@ impl NetStack {
     /// The number of tunnel lanes the caller has connections for.
     pub fn set_lanes(&mut self, n: usize) {
         self.lanes = n.max(1);
+        if self.lane_flows.len() < self.lanes {
+            self.lane_flows.resize(self.lanes, 0);
+        }
+    }
+
+    /// Grow the per-lane flow accounting when the host appends lanes (hot
+    /// switch adds fresh lanes) and return the new lane count.
+    pub fn add_lanes(&mut self, n: usize) -> usize {
+        let new_len = self.lane_flows.len() + n;
+        self.lane_flows.resize(new_len, 0);
+        self.lanes = new_len;
+        new_len
     }
 
     /// Move every flow bound to one lane onto another. Used when the old
@@ -313,6 +374,119 @@ impl NetStack {
                 f.lane = to;
             }
         }
+        if from != to {
+            self.lane_flows[from as usize] = 0;
+            self.reclaimable.push(from);
+        }
+    }
+
+    /// Lanes (old Conn/Tunnel indices) whose flows have all finished. The
+    /// host drops the matching Conn and Tunnel and calls `take_reclaimable`.
+    pub fn take_reclaimable(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut keep = Vec::new();
+        for lane in self.reclaimable.drain(..) {
+            if self.lane_flows.get(lane as usize).copied().unwrap_or(0) == 0 {
+                out.push(lane);
+            } else {
+                keep.push(lane);
+            }
+        }
+        self.reclaimable = keep;
+        out
+    }
+
+    /// Mark a lane whose tunnel/conn is gone (host recycled it): no flow may
+    /// stay on it. The host passes the old lane index.
+    pub fn retire_lane(&mut self, lane: u8) {
+        if self.retired.len() < self.lane_flows.len() {
+            self.retired.resize(self.lane_flows.len(), false);
+        }
+        if let Some(r) = self.retired.get_mut(lane as usize) {
+            *r = true;
+        }
+    }
+
+    /// Peak buffered bytes (to_app + to_conn across flows) and how often the
+    /// byte budget paused a flow's reads.
+    pub fn buffer_stats(&self) -> (usize, u64) {
+        (self.peak_buffer_bytes, self.backpressure_events)
+    }
+
+    /// Explain the route one hostname / address would take right now: which
+    /// rule matched and how. Used by the rule-trace page.
+    pub fn trace(&self, host: &str, ip: Option<Ipv4Addr>) -> RuleTraceOut {
+        let host_clean = host.trim().trim_end_matches('.');
+        let mut out = RuleTraceOut {
+            host: host_clean.to_ascii_lowercase(),
+            target: host_clean.to_ascii_lowercase(),
+            route: String::new(),
+            rule_kind: String::new(),
+            rule_value: String::new(),
+            country: String::new(),
+        };
+        let mut route = |r: &str, k: &str, v: String| {
+            out.route = r.to_string();
+            out.rule_kind = k.to_string();
+            out.rule_value = v;
+        };
+        if let Some(t) = self.rules.trace_domain(&out.host) {
+            let v = t.value.clone();
+            match t.action {
+                Action::Direct => route("direct", t.kind.as_str(), v),
+                Action::Tunnel => route("tunnel", t.kind.as_str(), v),
+                Action::Block => route("block", t.kind.as_str(), v),
+                Action::Lane(n) => route(&format!("lane{}", n), t.kind.as_str(), v),
+            }
+            return out;
+        }
+        if let Some(ip) = ip {
+            if let Some(t) = self.rules.trace_ipv4(ip) {
+                let v = t.value.clone();
+                match t.action {
+                    Action::Direct => route("direct", t.kind.as_str(), v),
+                    Action::Tunnel => route("tunnel", t.kind.as_str(), v),
+                    Action::Block => route("block", t.kind.as_str(), v),
+                    Action::Lane(n) => route(&format!("lane{}", n), t.kind.as_str(), v),
+                }
+                return out;
+            }
+            if let Some(a) = self.ip_rules.get(&ip).copied() {
+                let v = format!("{ip}");
+                match a {
+                    Action::Direct => route("direct", "dns", v),
+                    Action::Tunnel => route("tunnel", "dns", v),
+                    Action::Block => route("block", "dns", v),
+                    Action::Lane(n) => route(&format!("lane{}", n), "dns", v),
+                }
+                return out;
+            }
+            if self.route.rule_mode {
+                if let Some(cc) = self.route.domestic {
+                    let code = std::str::from_utf8(&cc).unwrap_or("");
+                    if crate::countries::contains(code, ip.octets()) {
+                        out.country = code.to_string();
+                        route("direct", "country", code.to_string());
+                        return out;
+                    }
+                }
+            }
+        }
+        route("tunnel", "default", String::new());
+        out
+    }
+
+    pub fn trace_json(&self, host: &str, ip: Option<Ipv4Addr>) -> String {
+        let t = self.trace(host, ip);
+        format!(
+            "{{\"host\":\"{}\",\"route\":\"{}\",\"kind\":\"{}\",\"value\":\"{}\",\"country\":\"{}\",\"lanes\":{}}}",
+            json_esc(&t.host),
+            json_esc(&t.route),
+            json_esc(&t.rule_kind),
+            json_esc(&t.rule_value),
+            json_esc(&t.country),
+            self.lanes
+        )
     }
 
     /// The domain / IP-CIDR rules checked before the home-country set.
@@ -480,114 +654,206 @@ impl NetStack {
         let mut directs = 0u64;
         let mut d_tx = 0u64;
         let mut d_rx = 0u64;
+        if self.lane_flows.len() != self.lanes {
+            self.lane_flows.resize(self.lanes, 0);
+        }
+        let mut lane_flows = std::mem::take(&mut self.lane_flows);
+        let mut retired = std::mem::take(&mut self.retired);
+        if retired.len() != self.lanes {
+            retired.resize(self.lanes, false);
+        }
+        let mut peak = self.peak_buffer_bytes;
+        let mut paused = self.backpressure_events;
         for (i, f) in flows.iter_mut().enumerate() {
             let sock = sockets.get_mut::<tcp::Socket>(f.handle);
             let st = sock.state();
             // App -> path: read first, so the name sniff can see it before
-            // the flow is routed.
+            // the flow is routed. Bounded: a flow whose path buffers are
+            // already at MAX_FLOW_BUFFER stops reading until they drain.
             if sock.may_recv() {
-                let _ = sock.recv(|buf| {
-                    f.to_conn.extend_from_slice(buf);
-                    (buf.len(), ())
-                });
+                if f.to_conn.len() < MAX_FLOW_BUFFER {
+                    let room = MAX_FLOW_BUFFER - f.to_conn.len();
+                    let _ = sock.recv(|buf| {
+                        let take = buf.len().min(room);
+                        f.to_conn.extend_from_slice(&buf[..take]);
+                        (take, ())
+                    });
+                } else {
+                    paused += 1;
+                }
             }
             if !f.decided && f.stream == 0 && f.direct.is_none() && st != TcpState::Listen && st != TcpState::Closed
             {
-                if conns[f.lane as usize].is_closed() {
-                    sock.abort();
-                    f.decided = true;
+                // A flow is routed by name/address rules even when the
+                // default tunnel is down: "direct" and "block" do not need
+                // it. Only a tunnel action waits for a live Conn.
+                let lane_open = conns.get(f.lane as usize).map(|c| !c.is_closed()).unwrap_or(false);
+                let name_port = matches!(f.rport, 443 | 8443 | 80 | 8080 | 53);
+                let waited = now.saturating_duration_since(f.created);
+                let sniff = if name_port && waited < Duration::from_millis(600) {
+                    rules::sniff(&f.to_conn, f.rport)
                 } else {
-                    // Sniff only where a host name is likely; other ports
-                    // route at once by address (no 600 ms stall).
-                    let name_port = matches!(f.rport, 443 | 8443 | 80 | 8080 | 53);
-                    let waited = now.saturating_duration_since(f.created);
-                    let sniff = if name_port && waited < Duration::from_millis(600) {
-                        rules::sniff(&f.to_conn, f.rport)
-                    } else {
-                        Sniff::Done(None)
-                    };
-                    if let Sniff::Done(domain) = sniff {
-                        f.decided = true;
-                        f.domain = domain.clone();
-                        let host = f.domain.clone().unwrap_or_else(|| f.target.clone());
-                        let by_rule = domain
-                            .as_deref()
-                            .and_then(|h| rules.domain(h))
-                            .or_else(|| match f.remote {
-                                IpAddress::Ipv4(a) => rules
-                                    .ipv4(a)
-                                    .or_else(|| self.ip_rules.get(&a).copied()),
-                                _ => None,
-                            });
-                        let took: &'static str = match by_rule {
-                            Some(Action::Block) => {
-                                sock.abort();
-                                "block"
+                    Sniff::Done(None)
+                };
+                if let Sniff::Done(domain) = sniff {
+                    f.decided = true;
+                    f.domain = domain.clone();
+                    let host = f.domain.clone().unwrap_or_else(|| f.target.clone());
+                    let mut trace_kind: &'static str = "default";
+                    let mut trace_value = String::new();
+                    let (by_rule, kind, value) = {
+                        if let Some(d) = domain.as_deref() {
+                            if let Some(t) = rules.trace_domain(d) {
+                                (Some(t.action), t.kind.as_str(), t.value)
+                            } else if let IpAddress::Ipv4(a) = f.remote {
+                                if let Some(t) = rules.trace_ipv4(a) {
+                                    (Some(t.action), t.kind.as_str(), t.value)
+                                } else if let Some(a2) = self.ip_rules.get(&a).copied() {
+                                    (Some(a2), "dns", format!("{a}"))
+                                } else {
+                                    (None, "", String::new())
+                                }
+                            } else {
+                                (None, "", String::new())
                             }
-                            Some(Action::Direct) => {
+                        } else if let IpAddress::Ipv4(a) = f.remote {
+                            if let Some(t) = rules.trace_ipv4(a) {
+                                (Some(t.action), t.kind.as_str(), t.value)
+                            } else if let Some(a2) = self.ip_rules.get(&a).copied() {
+                                (Some(a2), "dns", format!("{a}"))
+                            } else {
+                                (None, "", String::new())
+                            }
+                        } else {
+                            (None, "", String::new())
+                        }
+                    };
+                    if by_rule.is_some() {
+                        trace_kind = kind;
+                        trace_value = value.clone();
+                    }
+                    let mut took: &'static str = "tunnel";
+                    let mut lane_used: u8 = f.lane;
+                    let mut direct_failed = false;
+                    match by_rule {
+                        Some(Action::Block) => {
+                            sock.abort();
+                            took = "block";
+                        }
+                        Some(Action::Direct) => {
+                            let d = direct::dial(&f.target);
+                            if d.to_net.is_some() { directs += 1; }
+                            if d.to_net.is_none() {
+                                // The local dial failed (slot full, connect
+                                // refused): fall back to the tunnel instead
+                                // of killing the app's flow.
+                                direct_failed = true;
+                            }
+                            f.direct = Some(d);
+                            f.directed = true;
+                            took = "direct";
+                        }
+                        Some(Action::Tunnel) => {
+                            if lane_open && !retired.get(f.lane as usize).copied().unwrap_or(true) {
+                                f.stream = conns[f.lane as usize].open(&f.target);
+                            }
+                        }
+                        Some(Action::Lane(lane)) => {
+                            let lane = (lane as usize).min(self.lanes - 1) as u8;
+                            f.lane = lane;
+                            lane_used = lane;
+                            if conns.get(lane as usize).map(|c| !c.is_closed()).unwrap_or(false)
+                                && !retired.get(lane as usize).copied().unwrap_or(true)
+                            {
+                                f.stream = conns[lane as usize].open(&f.target);
+                            }
+                        }
+                        None => {
+                            let direct_hit = route.rule_mode
+                                && match (f.remote, route.domestic) {
+                                    (IpAddress::Ipv4(a), Some(cc)) => crate::countries::contains(
+                                        std::str::from_utf8(&cc).unwrap_or(""),
+                                        a.octets(),
+                                    ),
+                                    _ => false,
+                                };
+                            if direct_hit {
                                 let d = direct::dial(&f.target);
                                 if d.to_net.is_some() { directs += 1; }
+                                if d.to_net.is_none() {
+                                    direct_failed = true;
+                                }
                                 f.direct = Some(d);
                                 f.directed = true;
-                                "direct"
-                            }
-                            Some(Action::Tunnel) => {
+                                took = "direct";
+                                trace_kind = "country";
+                                trace_value = route
+                                    .domestic
+                                    .map(|cc| std::str::from_utf8(&cc).unwrap_or("").to_string())
+                                    .unwrap_or_default();
+                            } else if lane_open && !retired.get(f.lane as usize).copied().unwrap_or(true) {
                                 f.stream = conns[f.lane as usize].open(&f.target);
-                                "tunnel"
                             }
-                            Some(Action::Lane(lane)) => {
-                                let lane = (lane as usize).min(self.lanes - 1) as u8;
-                                f.lane = lane;
-                                f.stream = conns[lane as usize].open(&f.target);
-                                "tunnel"
-                            }
-                            None => {
-                                let direct_hit = route.rule_mode
-                                    && match (f.remote, route.domestic) {
-                                        (IpAddress::Ipv4(a), Some(cc)) => crate::countries::contains(
-                                            std::str::from_utf8(&cc).unwrap_or(""),
-                                            a.octets(),
-                                        ),
-                                        _ => false,
-                                    };
-                                if direct_hit {
-                                    let d = direct::dial(&f.target);
-                                    if d.to_net.is_some() { directs += 1; }
-                                    f.direct = Some(d);
-                                    f.directed = true;
-                                    "direct"
-                                } else {
-                                    f.stream = conns[f.lane as usize].open(&f.target);
-                                    "tunnel"
-                                }
-                            }
-                        };
-                        if decisions.len() >= 64 {
-                            decisions.pop_front();
                         }
-                        decisions.push_back(Decision {
-                            at: now,
-                            host,
-                            target: f.target.clone(),
-                            route: took,
-                        });
+                    }
+                    if direct_failed {
+                        // Local socket unavailable: prefer a live tunnel Conn.
+                        let mut lane = lane_used;
+                        if !conns.get(lane as usize).map(|c| !c.is_closed()).unwrap_or(false)
+                            || retired.get(lane as usize).copied().unwrap_or(true)
+                        {
+                            lane = 0;
+                            f.lane = 0;
+                        }
+                        f.direct = None;
+                        if conns.get(lane as usize).map(|c| !c.is_closed()).unwrap_or(false) {
+                            f.stream = conns[lane as usize].open(&f.target);
+                        }
+                        took = "tunnel";
+                        trace_kind = "direct-fallback";
+                        trace_value = "direct socket unavailable".into();
+                    }
+                    if decisions.len() >= 64 {
+                        decisions.pop_front();
+                    }
+                    decisions.push_back(Decision {
+                        at: now,
+                        host,
+                        target: f.target.clone(),
+                        route: took,
+                        rule_kind: trace_kind,
+                        rule_value: trace_value,
+                    });
+                    if let Some(n) = lane_flows.get_mut(lane_used as usize) {
+                        *n += 1;
                     }
                 }
             }
-            if conns[f.lane as usize].is_closed() {
+            // Only flows that ride the default tunnel (no stream opened yet
+            // and no stream started) die with a closed Conn: a decided
+            // direct/block flow is independent of the tunnel's state.
+            let waiting_for_tunnel =
+                !f.decided || (f.stream == 0 && f.direct.is_none() && !f.directed);
+            if waiting_for_tunnel && conns.get(f.lane as usize).map(|c| c.is_closed()).unwrap_or(true)
+            {
                 sock.abort();
             }
             if let Some(d) = f.direct.as_mut() {
                 if !f.to_conn.is_empty() {
                     if let Some(tx) = d.to_net.as_ref() {
+                        // try_send: a full writer queue means the far end is
+                        // slow; keep the bytes here and retry next round.
                         let n = f.to_conn.len() as u64;
-                        match tx.send(std::mem::take(&mut f.to_conn)) {
+                        match tx.try_send(std::mem::take(&mut f.to_conn)) {
                             Ok(()) => {
                                 d_tx += n;
                                 f.tx += n;
                             }
-                            Err(e) => {
-                                f.to_conn = e.0;
+                            Err(std::sync::mpsc::TrySendError::Full(bytes)) => {
+                                f.to_conn = bytes;
+                            }
+                            Err(std::sync::mpsc::TrySendError::Disconnected(bytes)) => {
+                                let _ = bytes;
                                 f.to_conn.clear();
                             }
                         }
@@ -619,9 +885,17 @@ impl NetStack {
             }
             // Path -> app.
             let far_done = if let Some(d) = f.direct.as_ref() {
+                // Drain a bounded slice from the socket each round: a fast
+                // far end with a slow app keeps the backlog in the socket
+                // (kernel backpressure) instead of in `to_app`.
+                let mut taken = 0usize;
                 loop {
+                    if taken >= MAX_FLOW_BUFFER {
+                        break;
+                    }
                     match d.from_net.try_recv() {
                         Ok(b) => {
+                            taken += b.len();
                             d_rx += b.len() as u64;
                             f.rx += b.len() as u64;
                             f.to_app.extend_from_slice(&b);
@@ -635,18 +909,34 @@ impl NetStack {
                 }
                 f.rx_closed
             } else {
-                if f.stream != 0 {
-                    while let Some(d) = conns[f.lane as usize].read(f.stream) {
-                        f.rx += d.len() as u64;
-                        f.to_app.extend_from_slice(&d);
+                if f.stream != 0 && !conns[f.lane as usize].is_closed() {
+                    // Bounded read: take no more than what is still buffered
+                    // (MAX_FLOW_BUFFER - to_app.len()) from the stream.
+                    // `read_into` only counts what it actually consumed as
+                    // delivered, so the stream window stays closed until the
+                    // app has the bytes — the old `read()` emptied the whole
+                    // read queue and marked it consumed, losing flow control.
+                    let room = MAX_FLOW_BUFFER.saturating_sub(f.to_app.len());
+                    if room > 0 {
+                        let d = conns[f.lane as usize].read_into(f.stream, room, &mut f.to_app);
+                        if d > 0 {
+                            f.rx += d as u64;
+                        }
+                    } else {
+                        paused += 1;
                     }
                 }
-                f.stream != 0 && conns[f.lane as usize].stream_finished(f.stream)
+                f.stream != 0
+                    && conns.get(f.lane as usize).map(|c| c.stream_finished(f.stream)).unwrap_or(true)
             };
             if !f.to_app.is_empty() && sock.can_send() {
                 if let Ok(n) = sock.send_slice(&f.to_app) {
                     f.to_app.drain(..n);
                 }
+            }
+            let held = f.to_app.len() + f.to_conn.len();
+            if held > peak {
+                peak = held;
             }
             // The far end's FIN -> FIN to the app once everything went.
             if (f.stream != 0 || f.direct.is_some())
@@ -658,11 +948,22 @@ impl NetStack {
                 f.far_fin = true;
             }
             if st == TcpState::Closed {
-                if f.stream != 0 && !conns[f.lane as usize].is_closed() {
-                    conns[f.lane as usize].close_stream(f.stream);
+                if f.stream != 0 {
+                    if let Some(c) = conns.get_mut(f.lane as usize) {
+                        if !c.is_closed() {
+                            c.close_stream(f.stream);
+                        }
+                    }
+                }
+                if let Some(d) = f.direct.as_mut() {
+                    d.close();
                 }
                 f.direct = None;
+                f.stream = 0;
                 dead.push(i);
+                if let Some(n) = lane_flows.get_mut(f.lane as usize) {
+                    *n = n.saturating_sub(1);
+                }
             }
         }
         for f in flows.iter_mut() {
@@ -705,6 +1006,16 @@ impl NetStack {
         self.directs += directs;
         self.direct_tx += d_tx;
         self.direct_rx += d_rx;
+        self.lane_flows = lane_flows;
+        self.retired = retired;
+        self.peak_buffer_bytes = peak;
+        self.backpressure_events = paused;
+        for i in 0..self.retired.len() {
+            if self.retired[i] && self.lane_flows.get(i).copied().unwrap_or(0) == 0 {
+                self.reclaimable.push(i as u8);
+                self.retired[i] = false;
+            }
+        }
         std::mem::take(&mut self.dev.tx)
     }
 
@@ -979,6 +1290,10 @@ impl NetStack {
             out.push_str(&json_esc(&d.target));
             out.push_str("\",\"route\":\"");
             out.push_str(d.route);
+            out.push_str("\",\"rule_kind\":\"");
+            out.push_str(d.rule_kind);
+            out.push_str("\",\"rule_value\":\"");
+            out.push_str(&json_esc(&d.rule_value));
             out.push_str("\",\"age\":");
             out.push_str(&d.at.elapsed().as_secs().to_string());
             out.push('}');
@@ -988,21 +1303,6 @@ impl NetStack {
     }
 }
 
-fn json_esc(s: &str) -> String {
-    let mut o = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
-            c => o.push(c),
-        }
-    }
-    o
-}
 
 /// The local and remote endpoints of a raw IPv4/IPv6 UDP packet, formatted as
 /// `ip:port` (IPv6 hosts bracketed).
