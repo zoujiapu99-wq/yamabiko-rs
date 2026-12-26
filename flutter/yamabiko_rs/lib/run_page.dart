@@ -3,8 +3,6 @@
 // / 节点), 网络速度 as one card with two sparkline tiles, and 链路详情 folded
 // away (link health / FEC recovery / traffic counters) until asked for.
 
-import 'dart:io' show Platform;
-
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
@@ -12,7 +10,6 @@ import 'app_state.dart';
 import 'geo.dart';
 import 'logs_page.dart';
 import 'theme.dart';
-import 'update.dart';
 import 'widgets.dart';
 
 class RunPage extends StatefulWidget {
@@ -62,8 +59,6 @@ class _RunPageState extends State<RunPage> {
                   ),
                 ),
               const PageHeader(title: '仪表盘', trailing: ThemeToggle()),
-              if (s.latestRelease != null)
-                _UpdateBanner(info: s.latestRelease!),
               Expanded(
                 child: ListView(
                   padding: const EdgeInsets.only(top: 4, bottom: 104),
@@ -122,95 +117,6 @@ String _detailsSummary(AppState s) {
   if (!s.isConnected) return '未运行';
   if (st == null || !st.hasLink) return '已连接 · 等待链路数据';
   return '延迟 ${st.rttMs.toStringAsFixed(0)} ms · 丢包 ${st.lossPct.toStringAsFixed(1)}%';
-}
-
-Future<void> _showUpdateDialog(BuildContext context, ReleaseInfo info) async {
-  final notes = info.notes.trim();
-  final go = await showDialog<bool>(
-    context: context,
-    builder: (ctx) => AlertDialog(
-      title: Text('发现新版本 ${info.version}'),
-      content: SingleChildScrollView(
-        child: Text(
-          notes.isEmpty ? '应用内下载并安装新版本，完成后自动打开系统安装器。' : notes,
-          style: const TextStyle(fontSize: 13, height: 1.5),
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(ctx, false),
-          child: const Text('稍后'),
-        ),
-        if (Platform.isAndroid && info.apkUrl.isNotEmpty)
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            style: FilledButton.styleFrom(
-              backgroundColor: YamabikoColors.green,
-            ),
-            child: const Text('立即更新'),
-          )
-        else if (!Platform.isAndroid && info.url.isNotEmpty)
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            style: FilledButton.styleFrom(
-              backgroundColor: YamabikoColors.green,
-            ),
-            child: const Text('打开下载页'),
-          ),
-      ],
-    ),
-  );
-  if (go != true || !context.mounted) return;
-  if (!Platform.isAndroid) {
-    await openExternal(info.url);
-    return;
-  }
-  final ok = await downloadUpdate(info.apkUrl);
-  if (!context.mounted) return;
-  ScaffoldMessenger.of(context).showSnackBar(
-    SnackBar(content: Text(ok ? '已开始下载，完成后自动打开安装' : '下载失败，请检查网络')),
-  );
-}
-
-class _UpdateBanner extends StatelessWidget {
-  final ReleaseInfo info;
-  const _UpdateBanner({required this.info});
-
-  @override
-  Widget build(BuildContext context) {
-    return AppCard(
-      child: InkWell(
-        borderRadius: BorderRadius.circular(16),
-        onTap: () => _showUpdateDialog(context, info),
-        child: Row(
-          children: [
-            Icon(Icons.system_update_outlined, color: YamabikoColors.green),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '发现新版本 ${info.version}',
-                    style: const TextStyle(fontWeight: FontWeight.w600),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    '点此在应用内下载并安装（不跳浏览器）',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: YamabikoColors.muted(context),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            Icon(Icons.chevron_right, color: YamabikoColors.muted(context)),
-          ],
-        ),
-      ),
-    );
-  }
 }
 
 class _NoNodeCard extends StatelessWidget {

@@ -90,11 +90,6 @@ final class YamabikoBridge: NSObject, FlutterPlugin {
     case "listApps": result([])
     case "setForeground": result(nil)
     case "fetch": fetch(args, result)
-    case "downloadApk": result(false)
-    case "openUrl":
-      if let s = args["url"] as? String, let u = URL(string: s) {
-        UIApplication.shared.open(u); result(true)
-      } else { result(false) }
     default:
       result(FlutterMethodNotImplemented)
     }

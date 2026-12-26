@@ -111,7 +111,7 @@
   - [x] 导入页（`tsubasa://` 解析 + 剪贴板）、订阅页（直链或 base64 列表，
         替换上次订阅节点）、节点编辑（名称 / 服务器 / 密码 / look SNI）
   - [x] 设置：外观与主题（自动/浅色/深色、7 调色板）、分应用代理、诊断日志、设计参数、
-        检查更新（GitHub Releases → 系统浏览器）
+        应用版本号展示
   - [x] 分应用代理：不启用 / 仅选中 / 排除选中，应用列表来自 `listApps`，
         经 VpnService `addAllowedApplication` / `addDisallowedApplication` 生效（重连后）
   - [x] Rust 核心补充：流层链路统计（`rtt_us / min_rtt_us / loss_pm / cwnd / sent_pkts /
@@ -123,7 +123,7 @@
   - [x] Rust 核心 fetch（经流层一次性 HTTP/1.1 GET）+ 仪表盘节点测速卡片（10 MiB，TTFB 与 Mbps）
   - [x] 分流 v0.2：规则 / 全局模式、家乡国家登记网段直连（Rust netstack 按流直拨 / 本机 TcpStream）、IPv6 拦截或经隧道、分流页 + 国家选择页
   - [ ] 分流的其余部分（域名规则 / 探测 / 通道 / 规则包 / 最近判定 / 连接列表）、多路径核心、
-        流量账本（今日/7天/30天、域名排行、应用排行、时段分布、按天）、IP 归属查询、应用内更新下载
+        流量账本（今日/7天/30天、域名排行、应用排行、时段分布、按天）、IP 归属查询
         —— 逐项状态与原因见 [`docs/PARITY.md`](docs/PARITY.md)
 
 ## 本机构建环境与验证要点
@@ -177,7 +177,7 @@ cp target/aarch64-linux-android/release/libyamabiko_android.so \
 cp target/x86_64-linux-android/release/libyamabiko_android.so \
    flutter/yamabiko_rs/android/app/src/main/jniLibs/x86_64/
 
-# Flutter 壳（方法通道 `yamabiko_rs`：startVpn / stopVpn / vpnActive / stats / openUrl）
+# Flutter 壳（方法通道 `yamabiko_rs`：startVpn / stopVpn / vpnActive / stats）
 cd flutter/yamabiko_rs
 flutter build apk --release   # → build/app/outputs/flutter-apk/app-release.apk
 ```

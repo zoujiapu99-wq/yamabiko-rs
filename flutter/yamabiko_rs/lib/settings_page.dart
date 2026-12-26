@@ -1,8 +1,5 @@
 // Yamabiko Rust — the 设置 (settings) page, after the trial client:
-// 外观与主题, 分流与代理 (分流, 分应用代理), 运行诊断 (诊断日志), 设计 (设计参数) and
-// 版本与更新 (检查更新).
-
-import 'dart:io' show Platform;
+// 外观与主题, 分流与代理 (分流, 分应用代理), 运行诊断 (诊断日志), 设计 (设计参数).
 
 import 'package:material_ui/material_ui.dart';
 
@@ -22,7 +19,6 @@ import 'logs_page.dart';
 import 'per_app_page.dart';
 import 'split_page.dart';
 import 'theme.dart';
-import 'update.dart';
 import 'widgets.dart';
 
 void showCapsuleToast(BuildContext context, String message) {
@@ -44,7 +40,6 @@ class SettingsPage extends StatefulWidget {
 }
 
 class _SettingsPageState extends State<SettingsPage> {
-  bool _checking = false;
   bool _backupBusy = false;
 
   void _toast(String message) => showCapsuleToast(context, message);
@@ -175,75 +170,6 @@ class _SettingsPageState extends State<SettingsPage> {
 
   void _push(Widget page) {
     Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => page));
-  }
-
-  Future<void> _checkUpdates() async {
-    if (_checking) return;
-    setState(() => _checking = true);
-    final info = await fetchLatestRelease();
-    if (!mounted) return;
-    setState(() => _checking = false);
-    if (info == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('检查更新失败：连不上 GitHub Releases')),
-      );
-      return;
-    }
-    if (compareVersions(info.version, kAppVersion) > 0) {
-      _showRelease(info);
-    } else {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('已是最新版本 $kAppVersion')));
-    }
-  }
-
-  Future<void> _showRelease(ReleaseInfo info) async {
-    final notes = info.notes.trim();
-    final go = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('发现新版本 ${info.version}'),
-        content: SingleChildScrollView(
-          child: Text(
-            notes.isEmpty ? '应用内下载并安装新版本，完成后自动打开系统安装器。' : notes,
-            style: const TextStyle(fontSize: 13, height: 1.5),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('稍后'),
-          ),
-          if (Platform.isAndroid && info.apkUrl.isNotEmpty)
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              style: FilledButton.styleFrom(
-                backgroundColor: YamabikoColors.green,
-              ),
-              child: const Text('立即更新'),
-            )
-          else if (!Platform.isAndroid && info.url.isNotEmpty)
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              style: FilledButton.styleFrom(
-                backgroundColor: YamabikoColors.green,
-              ),
-              child: const Text('打开下载页'),
-            ),
-        ],
-      ),
-    );
-    if (go != true || !mounted) return;
-    if (!Platform.isAndroid) {
-      await openExternal(info.url);
-      return;
-    }
-    final ok = await downloadUpdate(info.apkUrl);
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(ok ? '已开始下载，完成后自动打开安装' : '下载失败，请检查网络')),
-      );
-    }
   }
 
   String _perAppLine(AppState s) {
@@ -483,50 +409,6 @@ class _SettingsPageState extends State<SettingsPage> {
                           title: '设计参数',
                           subtitle: '圆角 · 间距 · 字号 · 阴影 · 玻璃材质，随时可调',
                           onTap: () => _push(const DesignPage()),
-                        ),
-                      ),
-                    ),
-                    const _SectionLabel('版本与更新'),
-                    AppCard(
-                      padding: const EdgeInsets.symmetric(vertical: 2),
-                      child: Material(
-                        type: MaterialType.transparency,
-                        child: ListTile(
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                          ),
-                          leading: Icon(
-                            Icons.system_update_outlined,
-                            color: YamabikoColors.green,
-                            size: 22,
-                          ),
-                          title: const Text(
-                            '检查更新',
-                            style: TextStyle(
-                              fontSize: 15,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          subtitle: Text(
-                            _checking ? '正在检查…' : '来自 GitHub Releases',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: YamabikoColors.muted(context),
-                            ),
-                          ),
-                          trailing: _checking
-                              ? const SizedBox(
-                                  width: 18,
-                                  height: 18,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                  ),
-                                )
-                              : Icon(
-                                  Icons.chevron_right,
-                                  color: YamabikoColors.muted(context),
-                                ),
-                          onTap: _checking ? null : _checkUpdates,
                         ),
                       ),
                     ),

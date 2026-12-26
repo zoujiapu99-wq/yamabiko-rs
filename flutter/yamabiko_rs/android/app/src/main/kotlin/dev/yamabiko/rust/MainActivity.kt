@@ -2,19 +2,12 @@ package dev.yamabiko.rust
 
 import android.app.Activity
 import android.app.ActivityManager
-import android.app.DownloadManager
-import android.content.BroadcastReceiver
-import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
-import android.net.Uri
 import android.net.ConnectivityManager
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.os.PowerManager
-import android.util.Log
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -43,8 +36,6 @@ open class MainActivity : FlutterActivity() {
     private var pendingFec = true
     private var pendingLook = "quic"
     private var pendingTransport = "auto"
-    private var updateDownloadId = -1L
-    private var updateReceiver: BroadcastReceiver? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -57,54 +48,6 @@ open class MainActivity : FlutterActivity() {
                 )
             } catch (_: Throwable) {}
             previous?.uncaughtException(thread, throwable)
-        }
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(context: Context?, intent: Intent?) {
-                if (intent?.action != DownloadManager.ACTION_DOWNLOAD_COMPLETE) return
-                val id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
-                Log.d("YamabikoRust", "download complete id=$id expected=$updateDownloadId")
-                if (id != updateDownloadId) return
-                installDownloaded(id)
-            }
-        }
-        updateReceiver = receiver
-        val filter = IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE)
-        if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
-        } else {
-            registerReceiver(receiver, filter)
-        }
-    }
-
-    override fun onDestroy() {
-        updateReceiver?.let {
-            try {
-                unregisterReceiver(it)
-            } catch (_: Exception) {}
-        }
-        updateReceiver = null
-        super.onDestroy()
-    }
-
-    private fun installDownloaded(id: Long) {
-        val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
-        val q = DownloadManager.Query().setFilterById(id)
-        val c = dm.query(q) ?: return
-        c.use { cur ->
-            if (!cur.moveToFirst()) return
-            val status = cur.getInt(cur.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
-            if (status != DownloadManager.STATUS_SUCCESSFUL) return
-        }
-        val uri = dm.getUriForDownloadedFile(id) ?: run { Log.e("YamabikoRust", "no uri for update"); return }
-        Log.d("YamabikoRust", "install uri=$uri")
-        try {
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            startActivity(intent)
-        } catch (e: Exception) {
-            Log.e("YamabikoRust", "install update: $e")
         }
     }
 
@@ -261,36 +204,6 @@ open class MainActivity : FlutterActivity() {
                         background(result) { RustTunnel.nativeProbeName(th) }
                     }
                     "stats" -> background(result) { YamabikoRustVpnService.stats() }
-                    "downloadApk" -> {
-                        val url = call.argument<String>("url") ?: ""
-                        if (url.isEmpty()) {
-                            result.success(false)
-                        } else {
-                            try {
-                                val file = File(
-                                    getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
-                                    "marmot-rs-update.apk"
-                                )
-                                if (file.exists()) file.delete()
-                                val req = DownloadManager.Request(Uri.parse(url))
-                                    .setTitle("Marmot Rust update")
-                                    .setMimeType("application/vnd.android.package-archive")
-                                    .setNotificationVisibility(
-                                        DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
-                                    )
-                                    .setDestinationInExternalFilesDir(
-                                        this,
-                                        Environment.DIRECTORY_DOWNLOADS,
-                                        "marmot-rs-update.apk"
-                                    )
-                                val id = (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
-                                updateDownloadId = id
-                                result.success(id > 0)
-                            } catch (e: Exception) {
-                                result.error("download", e.message, null)
-                            }
-                        }
-                    }
                     "setForeground" -> {
                         RustTunnel.nativeSetForeground(call.arguments as? Boolean ?: true)
                         result.success(null)
@@ -362,22 +275,6 @@ open class MainActivity : FlutterActivity() {
                             result.success(apps)
                         } catch (e: Exception) {
                             result.success(emptyList<Map<String, String>>())
-                        }
-                    }
-                    "openUrl" -> {
-                        val url = call.argument<String>("url") ?: ""
-                        if (url.isEmpty()) {
-                            result.success(false)
-                            return@setMethodCallHandler
-                        }
-                        try {
-                            startActivity(
-                                Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))
-                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            )
-                            result.success(true)
-                        } catch (e: Exception) {
-                            result.success(false)
                         }
                     }
                     else -> result.notImplemented()

@@ -15,10 +15,9 @@ See the top-level README for screenshots and the milestone list.
   `settings_page.dart`, `design_page.dart` — pages.
 - `lib/theme.dart`, `glass.dart`, `design.dart`, `widgets.dart` — the visual
   system (palettes, glass/flat material, design tokens, shared widgets).
-- `lib/update.dart` — GitHub Releases check.
 - `android/.../dev/yamabiko/rust/` — `MainActivity` (MethodChannel
   `yamabiko_rs`: startVpn / stopVpn / vpnActive / stats / logs / listApps /
-  fetch / chnrouteInfo / openUrl), `YamabikoRustVpnService` (VpnService shell; per-app routing via
+  fetch / chnrouteInfo), `YamabikoRustVpnService` (VpnService shell; per-app routing via
   addAllowedApplication / addDisallowedApplication), `RustTunnel` (JNI:
   nativeStart / nativeStop / nativeStats / nativeLogs).
 
