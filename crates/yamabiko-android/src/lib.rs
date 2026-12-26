@@ -874,7 +874,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
                     "lane {}: tunnel up: session {:08x} paths {}",
                     cfg.name, t.session.id(), t.path_count()
                 ));
-                lane_map.insert(cfg.name, idx);
+                lane_map.insert(cfg.name.to_ascii_lowercase(), idx);
                 lane_tunnels.push(t);
             }
             Err(e) => log(&format!("lane {}: handshake: {e}", cfg.name)),
@@ -1032,6 +1032,27 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
         if stop.load(Ordering::Relaxed) {
             break;
         }
+        // Recycle lanes whose flows all finished after a hot switch: drop
+        // the drained Conn/Tunnel/slot (fd, socket memory, ping traffic).
+        // The slot in `conns`/`lane_tunnels` becomes an empty placeholder
+        // (closed Conn, dead Tunnel) so indices stay stable for rules/lanes.
+        for old in net.take_reclaimable() {
+            let idx = old as usize;
+            if idx == 0 || idx >= conns.len() {
+                continue;
+            }
+            conns[idx] = make_conn(false);
+            conns[idx].close();
+            lane_tunnels[idx - 1] = Tunnel::dead();
+            tokens[idx] = 0;
+            // A lane entry that pointed at this slot is now dead: drop the
+            // mapping so the rule parser stops sending new flows there.
+            lane_map.retain(|_, v| *v != old);
+            log(&format!(
+                "lane slot {idx} recycled (drained); lanemap now {}",
+                lane_map.len()
+            ));
+        }
         // Pick up a switch requested by the Android service and start its
         // handshakes on a worker thread. The current tunnel keeps running
         // until the new primary (and any new lanes) are all up.
@@ -1109,6 +1130,16 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
                                 );
                             }
                             let old_lane_count = lane_tunnels.len();
+                            // Recycle the old default Conn/Tunnel: mark the
+                            // retired slot first — flows bound to it still
+                            // finish, and once its flow count is 0 the loop
+                            // drops the Tunnel (socket) and Conn. Before
+                            // this plan nothing was ever dropped: every hot
+                            // switch appended to lane_tunnels/conns/tokens
+                            // and the old socket + keepalive traffic lived
+                            // for the rest of the process (and lane ids, as
+                            // u8, eventually collided).
+                            net.retire_lane(0);
                             let old_idx = conns.len() as u8;
                             let old_token = tokens[0];
                             let old_conn = std::mem::replace(
@@ -1135,6 +1166,10 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
                             let lanes_changed = done.cfg.lanes_text != lanes_now;
                             let mut fresh_map = std::collections::HashMap::new();
                             if lanes_changed {
+                                // every old lane (1..=old_lane_count) is retired too
+                                for li in 0..old_lane_count {
+                                    net.retire_lane((li + 1) as u8);
+                                }
                                 for (name, t) in up.lanes {
                                     let idx = conns.len() as u8;
                                     log(&format!(
@@ -1143,7 +1178,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
                                         t.session.id(),
                                         t.path_count()
                                     ));
-                                    fresh_map.insert(name, idx);
+                                    fresh_map.insert(name.to_ascii_lowercase(), idx);
                                     lane_tunnels.push(t);
                                     conns.push(make_conn(done.cfg.fec));
                                     tokens.push(
@@ -1209,6 +1244,15 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
         } else {
             1000
         };
+        if tunnel.reconnecting() {
+            wait_ms = wait_ms.min(100);
+        }
+        if S_SWITCHING.load(Ordering::Relaxed) {
+            // A hot switch handshakes on a worker thread; wake promptly so
+            // the finished switch is picked up without waiting a full idle
+            // sleep (the old loop took up to 1 s to notice).
+            wait_ms = wait_ms.min(50);
+        }
         // Wake for the stream layer's next timer instead of rounding up to a
         // fixed 10 ms tick; this trims retransmit and pacing latency.
         let dl_now = StdInstant::now();
@@ -1218,7 +1262,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
                 wait_ms = wait_ms.min(due.max(1));
             }
         }
-        let mut fds: Vec<libc::pollfd> = Vec::with_capacity(1 + tunnel.path_count());
+        let mut fds: Vec<libc::pollfd> = Vec::with_capacity(2 + tunnel.path_count());
         let mut tun_events = libc::POLLIN;
         if !tun_pending.is_empty() {
             tun_events |= libc::POLLOUT;
@@ -1228,12 +1272,33 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
             events: tun_events,
             revents: 0,
         });
+        // Per-pollfd index ranges: [1, main_fds]), then each lane's range.
+        // A hot switch pings at most 10 ms; this round's fail stays a 10 ms
+        // stall instead of waiting the full 1000 ms idle tick.
+        let main_paths = tunnel.raw_fds();
+        let main_fd_end = fds.len() + main_paths.len();
         for sfd in tunnel.raw_fds() {
             fds.push(libc::pollfd {
                 fd: sfd,
                 events: libc::POLLIN,
                 revents: 0,
             });
+        }
+        // Auxiliary lanes: their UDP sockets must wake poll too — before,
+        // only the main tunnel's paths were in the set, so a lane reply
+        // waited for the next timer or the 1 s idle tick (and lane
+        // retransmits / FEC repairs were delayed by it).
+        let mut lane_fd_ranges: Vec<(usize, usize)> = Vec::with_capacity(lane_tunnels.len());
+        for lt in lane_tunnels.iter() {
+            let start = fds.len();
+            for sfd in lt.raw_fds() {
+                fds.push(libc::pollfd {
+                    fd: sfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            lane_fd_ranges.push((start, fds.len()));
         }
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait_ms) };
         if rc < 0 {
@@ -1357,7 +1422,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
             }
         }
 
-        let net_ready = fds[1..].iter().any(|p| p.revents & libc::POLLIN != 0);
+        let net_ready = fds[1..main_fd_end].iter().any(|p| p.revents & libc::POLLIN != 0);
         if net_ready {
             let (ips, streams) = tunnel.poll_mixed(Duration::from_millis(0));
             for ip in ips {
@@ -1392,7 +1457,23 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
             }
         }
         // Lane sessions: poll each lane's UDP socket and stream relay.
+        // A lane with no ready fd and no pending stream work is skipped:
+        // `poll_mixed` on every lane each turn was O(lanes) syscalls even
+        // when idle (plus per-lane net.poll below).
+        let lane_has_work = |li: usize, fds: &[libc::pollfd]| -> bool {
+            let (a, b) = lane_fd_ranges.get(li).copied().unwrap_or((0, 0));
+            fds.get(a..b)
+                .map(|r| r.iter().any(|p| p.revents & libc::POLLIN != 0))
+                .unwrap_or(false)
+        };
         for li in 0..lane_tunnels.len() {
+            if lane_tunnels[li].is_dead() {
+                continue;
+            }
+            if !lane_has_work(li, &fds) && conns.get(li + 1).map(|c| !c.has_work()).unwrap_or(true)
+            {
+                continue;
+            }
             let (ips, streams) = lane_tunnels[li].poll_mixed(Duration::from_millis(0));
             for ip in ips {
                 out_pkts += 1;
@@ -1418,7 +1499,14 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
                     log(&format!("lane {} send_stream: {e}", li + 1));
                 }
             }
-            for ip in net.poll(now, &mut conns) {
+        }
+        // One stack turn after every lane's received stream bytes are in:
+        // the loop used to call net.poll() once per lane, each time walking
+        // every flow in the stack (O(lanes × flows)).
+        if fds[1..main_fd_end].iter().any(|p| p.revents & libc::POLLIN != 0)
+            || fds.iter().enumerate().any(|(i, p)| i >= 1 && p.revents & libc::POLLIN != 0)
+        {
+            for ip in net.poll(StdInstant::now(), &mut conns) {
                 out_pkts += 1;
                 rx_bytes += ip.len() as u64;
                 tun_write(fd, &mut tun_pending, &ip);
@@ -1529,14 +1617,24 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, stop: Arc<AtomicBool>) {
         for t in lane_tunnels.iter_mut() {
             t.idle_tick(Duration::from_millis(0));
         }
-        if tunnel.needs_reconnect() {
+        if tunnel.needs_reconnect() && !tunnel.reconnecting() {
             let quiet = tunnel.quiet_for();
-            match tunnel.reconnect(Duration::from_secs(6)) {
-                Ok(()) => {
-                    log(&format!("session reconnected after {}s of silence", quiet.as_secs()));
+            match tunnel.reconnect_split() {
+                Ok(()) => log(&format!(
+                    "reconnect: background handshake started after {}s of silence",
+                    quiet.as_secs()
+                )),
+                Err(e) => log(&format!("reconnect: {e}")),
+            }
+        }
+        if tunnel.reconnecting() {
+            match tunnel.poll_reconnect() {
+                None => {}
+                Some(Ok(())) => {
+                    log("session reconnected (background)");
                     for c in conns.iter_mut() { c.ping(); }
                 }
-                Err(e) => log(&format!("reconnect: {e}")),
+                Some(Err(e)) => log(&format!("reconnect: {e}")),
             }
         }
         tunnel.idle_tick(Duration::from_millis(0));

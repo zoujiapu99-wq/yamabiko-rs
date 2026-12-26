@@ -813,6 +813,16 @@ impl Conn {
         self.closed
     }
 
+    /// Whether this Conn has anything left to do this turn: queued outgoing
+    /// packets, open streams, or a timer due now. Used by the lane loop to
+    /// skip an idle lane instead of polling it every round.
+    pub fn has_work(&self) -> bool {
+        !self.outq.is_empty()
+            || !self.streams.is_empty()
+            || self.backlog > 0
+            || self.ping_due
+    }
+
     pub fn ping(&mut self) {
         self.ping_due = true;
     }

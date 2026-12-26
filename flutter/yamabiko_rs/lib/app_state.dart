@@ -2064,7 +2064,16 @@ class AppState extends ChangeNotifier {
           reachable = (ms ?? -1) > 0;
         }
       } catch (_) {}
-      if (!reachable) {
+      // transport=auto: the Rust core can fall back to the local TLS relay
+      // even when the QUIC probe fails (UDP 15300 black-holed, Wi-Fi/mobile
+      // handover, etc.). The old code returned here on a failed probe and
+      // hotSwitch never ran, so a node that connects on a cold start
+      // reported "no answer" during a hot switch. Always give the actual
+      // handshake a chance: it either succeeds or fails without killing the
+      // old tunnel (hotSwitch keeps the previous tunnel on failure).
+      final autoFallback =
+          (target?.transport ?? 'auto') == 'auto' && (target?.look ?? 'quic') != 'tls';
+      if (!reachable && !autoFallback) {
         activeNodeId = previous;
         await _persistNodes();
         switchingTo = '';
@@ -2075,6 +2084,8 @@ class AppState extends ChangeNotifier {
         notifyListeners();
         return;
       }
+      // A handshake that also fails in auto mode is reported through
+      // stats.switchErr below; the old tunnel stays up.
       try {
         await hotSwitch(reportFailure: false, serverOverride: probedServer);
         if (stats?.switchErr.isNotEmpty == true) {

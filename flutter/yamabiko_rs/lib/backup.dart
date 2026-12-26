@@ -18,6 +18,13 @@ import 'theme.dart';
 const String _format = 'yamabiko-backup';
 const int _version = 1;
 
+/// Transaction state of a restore: the old code called `_writeFiles` (which
+/// deletes the root first) to "restore" when moving the old directory had
+/// failed — deleting the good config in the middle of a failed restore. The
+/// state machine in `restoreJson` never deletes the root unless the new tree
+/// was actually renamed into place.
+enum _RestoreState { preparing, staged, oldMoved, newInstalled, committed }
+
 class BackupException implements Exception {
   final String message;
   const BackupException(this.message);
@@ -135,8 +142,8 @@ class ConfigBackup {
     final rollback = Directory(
       '$dirPath.backup-rollback-${DateTime.now().microsecondsSinceEpoch}',
     );
-    var oldMoved = false;
-    var newMoved = false;
+    var state = _RestoreState.preparing;
+    var prefsTouched = false;
     try {
       await stage.create(recursive: true);
       for (final entry in parsed.files.entries) {
@@ -144,40 +151,93 @@ class ConfigBackup {
         await out.parent.create(recursive: true);
         await out.writeAsBytes(base64Decode(entry.value), flush: true);
       }
+      // Every staged file must be complete before the live tree is touched.
+      for (final entry in parsed.files.entries) {
+        final out = File('${stage.path}${Platform.pathSeparator}${entry.key}');
+        if (!await out.exists() || await out.length() != base64Decode(entry.value).length) {
+          throw const BackupException('暂存写入不完整，未改动现有配置');
+        }
+      }
+      state = _RestoreState.staged;
       if (await root.exists()) {
         await root.rename(rollback.path);
-        oldMoved = true;
+        state = _RestoreState.oldMoved;
       }
       await stage.rename(root.path);
-      newMoved = true;
-      await sp.clear();
-      for (final entry in parsed.preferences.entries) {
-        await _setPreference(sp, entry.key, entry.value);
+      state = _RestoreState.newInstalled;
+      prefsTouched = true;
+      // Record the preference rollback set before clearing, one key at a time.
+      final newPrefs = <String, Object?>{
+        for (final e in parsed.preferences.entries) e.key: e.value,
+      };
+      for (final key in sp.getKeys().toList()) {
+        if (!newPrefs.containsKey(key)) {
+          final ok = await sp.remove(key);
+          if (!ok) throw BackupException('无法移除偏好设置 $key');
+        }
+      }
+      for (final entry in newPrefs.entries) {
+        final ok = await _setPreferenceChecked(sp, entry.key, entry.value);
+        if (!ok) throw BackupException('无法写入偏好设置 ${entry.key}');
       }
       Design.instance.tokens = DesignTokens.defaults;
       await Design.instance.load();
       await AppState.instance.load();
-      if (oldMoved && await rollback.exists()) {
+      state = _RestoreState.committed;
+      if (await rollback.exists()) {
         try {
           await rollback.delete(recursive: true);
         } catch (_) {
-          // The new configuration is already active; cleanup can be retried later.
+          // The new configuration is active; cleanup can be retried later.
         }
       }
     } catch (error) {
       try {
-        if (newMoved && await root.exists()) {
-          await root.delete(recursive: true);
+        // Roll back only what was reached in the state machine. Never
+        // `_writeFiles` over the root when the old tree is still in place:
+        // `_writeFiles` starts by deleting the root.
+        switch (state) {
+          case _RestoreState.preparing:
+          case _RestoreState.staged:
+            // Live tree untouched; nothing to undo.
+            break;
+          case _RestoreState.oldMoved:
+            if (await rollback.exists()) {
+              if (await root.exists()) await root.delete(recursive: true);
+              await rollback.rename(root.path);
+            }
+            break;
+          case _RestoreState.newInstalled:
+          case _RestoreState.committed:
+            if (await root.exists()) await root.delete(recursive: true);
+            if (await rollback.exists()) {
+              await rollback.rename(root.path);
+            } else if (!await root.exists()) {
+              // There was no old tree to move (fresh install): the new
+              // tree is removed, and the captured tree is rebuilt only
+              // because the root does not exist — safe now.
+              if (beforeFiles.isNotEmpty) {
+                await root.create(recursive: true);
+                for (final e in beforeFiles.entries) {
+                  final f = File('${root.path}${Platform.pathSeparator}${e.key}');
+                  await f.parent.create(recursive: true);
+                  await f.writeAsBytes(base64Decode(e.value), flush: true);
+                }
+              }
+            }
+            break;
         }
-        if (oldMoved && await rollback.exists()) {
-          await rollback.rename(root.path);
+        if (prefsTouched) {
+          final currentKeys = sp.getKeys().toList();
+          for (final key in currentKeys) {
+            if (!beforePrefs.containsKey(key)) {
+              await sp.remove(key);
+            }
+          }
+          for (final entry in beforePrefs.entries) {
+            await _setPreferenceChecked(sp, entry.key, entry.value);
+          }
         }
-        await sp.clear();
-        for (final entry in beforePrefs.entries) {
-          await _setPreference(sp, entry.key, entry.value);
-        }
-        // On a platform where directory rename failed, restore the captured tree.
-        if (!oldMoved) await _writeFiles(root, beforeFiles);
         await Design.instance.load();
         await AppState.instance.load();
       } catch (rollbackError) {
@@ -187,7 +247,7 @@ class ConfigBackup {
       throw BackupException('恢复失败，已还原原配置：$error');
     } finally {
       if (await stage.exists()) await stage.delete(recursive: true);
-      if (await rollback.exists() && !oldMoved) {
+      if (await rollback.exists() && state == _RestoreState.committed) {
         await rollback.delete(recursive: true);
       }
     }
@@ -328,19 +388,29 @@ class ConfigBackup {
     String key,
     Object? value,
   ) async {
+    final ok = await _setPreferenceChecked(sp, key, value);
+    if (!ok) throw BackupException('无法写入设置项：$key');
+  }
+
+  /// Same as `_setPreference` but reports the platform's bool result; the
+  /// old version discarded it and a failed write looked like a success.
+  static Future<bool> _setPreferenceChecked(
+    SharedPreferences sp,
+    String key,
+    Object? value,
+  ) async {
     if (value is String) {
-      await sp.setString(key, value);
+      return sp.setString(key, value);
     } else if (value is bool) {
-      await sp.setBool(key, value);
+      return sp.setBool(key, value);
     } else if (value is int) {
-      await sp.setInt(key, value);
+      return sp.setInt(key, value);
     } else if (value is double) {
-      await sp.setDouble(key, value);
+      return sp.setDouble(key, value);
     } else if (value is List) {
-      await sp.setStringList(key, List<String>.from(value));
-    } else {
-      throw BackupException('设置项数据无效：$key');
+      return sp.setStringList(key, List<String>.from(value));
     }
+    throw BackupException('设置项数据无效：$key');
   }
 }
 

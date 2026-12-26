@@ -232,6 +232,8 @@ pub struct Tunnel {
     /// A background reconnect in flight (see `reconnect_split`).
     reconnect_rx: Option<std::sync::mpsc::Receiver<Result<Tunnel, String>>>,
     reconnect_started: Instant,
+    /// True for a recycled placeholder (see `dead()`).
+    dead_flag: bool,
 }
 
 impl Tunnel {
@@ -420,6 +422,7 @@ impl Tunnel {
             frag_stream_pending: Vec::new(),
             reconnect_rx: None,
             reconnect_started: now,
+            dead_flag: false,
         })
     }
 
@@ -754,6 +757,51 @@ impl Tunnel {
         Ok(())
     }
 
+    /// A placeholder Tunnel for a recycled lane slot: no paths, no
+    /// keepalive. Callers skip it (`is_dead()`); every poll sees an empty fd
+    /// list and every send fails fast. Before this, the host kept the old
+    /// Tunnel alive for the rest of the process (socket + keepalive traffic)
+    /// after a hot switch; the slot now becomes a dead placeholder.
+    pub fn dead() -> Tunnel {
+        let dummy = Session::dead();
+        Tunnel {
+            socks: Vec::new(),
+            pending_paths: None,
+            session: dummy,
+            shaper: None,
+            seq: 0,
+            sent: 0,
+            recv: 0,
+            last_out: Instant::now(),
+            last_heard: Instant::now(),
+            psk: [0u8; 32],
+            sni: String::new(),
+            epoch: Instant::now(),
+            rr: 0,
+            paths: Vec::new(),
+            hops: Vec::new(),
+            fields: Fields::default(),
+            frame_parse_err: 0,
+            fec_repair_rx: 0,
+            fec_cfg_rx: 0,
+            fec_cfg_repairs: 0,
+            frag_rx: 0,
+            frag_rebuilt: 0,
+            frag_bytes: 0,
+            frag_drop: 0,
+            frag_parts: VecDeque::new(),
+            frag_stream_pending: Vec::new(),
+            reconnect_rx: None,
+            reconnect_started: Instant::now(),
+            dead_flag: true,
+        }
+    }
+
+    /// True for a recycled placeholder (see `dead()`).
+    pub fn is_dead(&self) -> bool {
+        self.dead_flag
+    }
+
     /// True while a background reconnect is in flight.
     pub fn reconnecting(&self) -> bool {
         self.reconnect_rx.is_some()
@@ -848,6 +896,9 @@ impl Tunnel {
     /// Like `poll_ip`, and also the STREAM-channel packets (`0x0f`) that
     /// arrived: (token, stream-layer packet) for the `stream::Conn`.
     pub fn poll_mixed(&mut self, wait: Duration) -> (Vec<Vec<u8>>, Vec<(u32, Vec<u8>)>) {
+        if self.dead_flag {
+            return (Vec::new(), Vec::new());
+        }
         self.poll_pending_paths();
         let mut ips = Vec::new();
         let mut streams = Vec::new();

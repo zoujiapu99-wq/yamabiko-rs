@@ -56,7 +56,7 @@ class YamabikoRustVpnService : VpnService() {
             return START_NOT_STICKY
         }
         tun = pfd
-        handle = RustTunnel.nativeStart(pfd.fd, server, password, sni)
+        handle = RustTunnel.startSimple(pfd.fd, server, password, sni)
         Log.i(TAG, "tunnel started handle=$handle fd=${pfd.fd}")
         return START_STICKY
     }

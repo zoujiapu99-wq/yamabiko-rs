@@ -126,7 +126,7 @@ class YamabikoRustVpnService : VpnService() {
         }
         tun = pfd
         val fallback = startRelay(server)
-        handle = RustTunnel.nativeStart(
+        handle = RustTunnel.startJson(
             pfd.fd, server, password, sni, split, tunAddr.trim(), domestic, paths, rules, fallback, lanes,
             mtu, fec, look, transport
         )
@@ -165,7 +165,7 @@ class YamabikoRustVpnService : VpnService() {
         if (server.isEmpty() || password.isEmpty()) return START_NOT_STICKY
         Log.i(TAG, "switching tunnel on fd=${pfd.fd} server=$server")
         val fallback = startRelay(server, keepOld = true)
-        val accepted = RustTunnel.nativeHotSwitch(
+        val accepted = RustTunnel.hotSwitchJson(
             handle, server, password, sni, split, domestic, paths, rules, fallback, lanes,
             fec, look, transport
         )
@@ -181,7 +181,7 @@ class YamabikoRustVpnService : VpnService() {
         isUp = false
         relay?.close()
         val fallback2 = startRelay(server)
-        handle = RustTunnel.nativeStart(
+        handle = RustTunnel.startJson(
             pfd.fd, server, password, sni, split, tunAddr.trim(), domestic, paths, rules, fallback2, lanes,
             mtu, fec, look, transport
         )

@@ -7,7 +7,13 @@ object RustTunnel {
     }
 
     /** Hand the TUN fd and the server settings to the Rust loop; returns a handle. */
-    external fun nativeStart(
+    /** Start from one JSON config object (fields: server, password, sni, split, tunAddr, domestic, paths, rules, fallback, lanes, mtu, fec, look, transport). */
+    external fun nativeStart(fd: Int, cfgJson: String): Long
+
+    /** Hot switch from a JSON config object (same fields, no fd/mtu/tunAddr). */
+    external fun nativeHotSwitch(handle: Long, cfgJson: String): Boolean
+
+    external fun nativeStartArgs(
         fd: Int,
         server: String,
         password: String,
@@ -28,7 +34,7 @@ object RustTunnel {
     external fun nativeProbe(server: String, password: String, sni: String): Int
 
     /** Queue a switch on the live loop; false when there is no live handle. */
-    external fun nativeHotSwitch(
+    external fun nativeHotSwitchArgs(
         handle: Long,
         server: String,
         password: String,
@@ -89,4 +95,52 @@ object RustTunnel {
 
     /** {"cc":"cn","count":N} for one home country. */
     external fun nativeDomesticInfo(cc: String): String?
+
+    /** One flat JSON object from the Kotlin side; Rust parses it (parse_tun_cfg). */
+    private fun esc(v: String): String = buildString {
+        append('"')
+        for (c in v) {
+            when (c) {
+                '"' -> append("\\\"")
+                '\\' -> append("\\\\")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                else -> if (c < ' ') append(String.format("\\u%04x", c.code)) else append(c)
+            }
+        }
+        append('"')
+    }
+
+    private fun cfgJson(
+        server: String, password: String, sni: String, split: String, tunAddr: String,
+        domestic: String, paths: Int, rules: String, fallback: String, lanes: String,
+        mtu: Int, fec: Boolean, look: String, transport: String
+    ): String = "{" +
+        "\"server\":" + esc(server) + "," +
+        "\"password\":" + esc(password) + "," +
+        "\"sni\":" + esc(sni) + "," +
+        "\"split\":" + esc(split) + "," +
+        "\"tunAddr\":" + esc(tunAddr) + "," +
+        "\"domestic\":" + esc(domestic) + "," +
+        "\"paths\":" + paths + "," +
+        "\"rules\":" + esc(rules) + "," +
+        "\"fallback\":" + esc(fallback) + "," +
+        "\"lanes\":" + esc(lanes) + "," +
+        "\"mtu\":" + mtu + "," +
+        "\"fec\":" + fec + "," +
+        "\"look\":" + esc(look) + "," +
+        "\"transport\":" + esc(transport) + "}"
+
+    fun startJson(
+        fd: Int, server: String, password: String, sni: String, split: String, tunAddr: String,
+        domestic: String, paths: Int, rules: String, fallback: String, lanes: String,
+        mtu: Int, fec: Boolean, look: String, transport: String
+    ): Long = nativeStart(fd, cfgJson(server, password, sni, split, tunAddr, domestic, paths, rules, fallback, lanes, mtu, fec, look, transport))
+
+    fun hotSwitchJson(
+        handle: Long, server: String, password: String, sni: String, split: String,
+        domestic: String, paths: Int, rules: String, fallback: String, lanes: String,
+        fec: Boolean, look: String, transport: String
+    ): Boolean = nativeHotSwitch(handle, cfgJson(server, password, sni, split, "", domestic, paths, rules, fallback, lanes, 0, fec, look, transport))
 }

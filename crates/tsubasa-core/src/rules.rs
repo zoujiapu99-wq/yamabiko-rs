@@ -50,6 +50,14 @@ impl RuleSet {
     /// Parse rules, mapping an action that names a lane to its lane index;
     /// unknown actions are skipped (a typo never takes the tunnel down).
     pub fn parse_with_lanes(text: &str, lanes: &HashMap<String, u8>) -> RuleSet {
+        // Lane names are looked up in lower case (the action text is
+        // lower-cased before lookup), so normalise the map keys here: the
+        // host may store display names like `Game` — the old code stored
+        // them verbatim and the rule silently never matched.
+        let lanes: HashMap<String, u8> = lanes
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), *v))
+            .collect();
         let mut set = RuleSet::default();
         for line in text.lines() {
             let line = line.trim();

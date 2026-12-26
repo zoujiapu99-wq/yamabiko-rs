@@ -397,6 +397,32 @@ impl Session {
         })
     }
 
+    /// A dead placeholder session with no keys: used by `Tunnel::dead()`
+    /// for recycled lane slots. `id()` is 0 and every send fails (no phase
+    /// keys), so nothing can leave it.
+    pub fn dead() -> Session {
+        let mut windows = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let mut row = Vec::with_capacity(MAX_PATHS);
+            for _ in 0..MAX_PATHS {
+                row.push(None);
+            }
+            windows.push(row);
+        }
+        Session {
+            id: 0,
+            initiator: true,
+            version: 0,
+            caps: 0,
+            peer_caps: 0,
+            phase: std::cell::RefCell::new([None, None]),
+            send_num: std::cell::Cell::new([[0u64; MAX_PATHS]; 2]),
+            windows: std::cell::RefCell::new(windows),
+            upgraded: std::cell::Cell::new(true),
+            chain: std::cell::RefCell::new(None),
+        }
+    }
+
     pub fn id(&self) -> u32 {
         self.id
     }
