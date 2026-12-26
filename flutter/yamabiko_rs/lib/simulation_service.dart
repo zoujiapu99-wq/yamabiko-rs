@@ -15,6 +15,7 @@ const simulationNames = [
   '慢速消费者',
   '连接关闭',
   '双路径链路扰动',
+  '混合场景（丢包 + 抖动 + 切换）',
 ];
 const simulationPresets = [
   'clean',
@@ -26,6 +27,7 @@ const simulationPresets = [
   'slow_consumer',
   'close',
   'multipath',
+  'hybrid',
 ];
 
 typedef _NativeRun = Pointer<Uint8> Function(Uint32, Uint32, Uint32);

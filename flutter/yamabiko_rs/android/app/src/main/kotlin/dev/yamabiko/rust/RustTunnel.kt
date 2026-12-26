@@ -2,8 +2,11 @@ package dev.yamabiko.rust
 
 /** The native half of the tunnel (crates/yamabiko-android). */
 object RustTunnel {
+    external fun nativeSetOsVersion(version: String)
+
     init {
         System.loadLibrary("yamabiko_android")
+        nativeSetOsVersion(android.os.Build.VERSION.RELEASE)
     }
 
     /** Hand the TUN fd and the server settings to the Rust loop; returns a handle. */

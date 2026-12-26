@@ -29,3 +29,5 @@ pub mod config;
 pub mod engine;
 
 pub mod simulation;
+
+pub mod resources;

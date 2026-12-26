@@ -5,12 +5,16 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import 'app_state.dart';
+import 'resource_stats.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
 /// Allowlist export: never include node addresses, passwords, subscription URLs,
 /// logs, rule contents or raw native error messages.
-Map<String, dynamic> diagnosticSnapshot(RustStats? stats) => {
+Map<String, dynamic> diagnosticSnapshot(
+  RustStats? stats, {
+  Iterable<ResourceStats> trend = const [],
+}) => {
   'schema_version': 1,
   'app_version': kAppVersion,
   'platform': Platform.operatingSystem,
@@ -25,6 +29,7 @@ Map<String, dynamic> diagnosticSnapshot(RustStats? stats) => {
   'paths': stats?.paths.length,
   'flows': stats?.flows,
   'resources': {
+    ...?stats?.resources.toJson(),
     for (final key in [
       'peak_buf',
       'backpressure',
@@ -36,11 +41,14 @@ Map<String, dynamic> diagnosticSnapshot(RustStats? stats) => {
     ])
       key: stats?.diag[key] is num ? stats!.diag[key] : null,
   },
+  'resource_trend': [
+    for (final sample in trend.take(ResourceTrend.capacity)) sample.toJson(),
+  ],
   'unavailable': [
-    'process_memory_trend',
-    'fd_trend',
-    'os_version',
-    'effective_mtu',
+    if (stats?.resources.rssBytes == null) 'rss_bytes',
+    if (stats?.resources.fdCount == null) 'fd_count',
+    if (stats?.resources.osVersion == null) 'os_version',
+    if (stats?.resources.effectiveMtu == null) 'effective_mtu',
   ],
 };
 
@@ -52,7 +60,9 @@ class DiagnosticsPage extends StatelessWidget {
     body: LiveBuilder(
       listenable: AppState.instance,
       builder: (context, _) {
-        final report = diagnosticSnapshot(AppState.instance.stats);
+        final state = AppState.instance;
+        final samples = state.resourceTrend.samples;
+        final report = diagnosticSnapshot(state.stats, trend: samples);
         final text = const JsonEncoder.withIndent('  ').convert(report);
         return ListView(
           padding: const EdgeInsets.all(20),
@@ -76,7 +86,9 @@ class DiagnosticsPage extends StatelessWidget {
               },
             ),
             const SizedBox(height: 12),
-            const Text('进程内存/FD 趋势、系统版本及实际 MTU 尚未由两端统一采集，未用配置值替代实测值。'),
+            Text(
+              '已保留 ${samples.length}/${ResourceTrend.capacity} 个资源样本，随现有状态刷新采集；切换会话后重新记录。MTU 来自系统接口实测，读取失败显示 null。',
+            ),
           ],
         );
       },

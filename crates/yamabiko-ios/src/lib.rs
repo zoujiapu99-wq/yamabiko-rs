@@ -826,6 +826,9 @@ pub extern "C" fn ym_stats() -> *const c_char {
     wake_engine();
     let text = stats().lock().map(|g| g.clone()).unwrap_or_default();
     let owned = if text.is_empty() { "{}".to_string() } else { text };
+    let resources = tsubasa_core::resources::sample(None,
+        (READY.load(Ordering::Acquire) == 1).then_some([10, 9, 0, 2]));
+    let owned = tsubasa_core::resources::attach(&owned, resources);
     tls_c(&STATS_C, &owned)
 }
 

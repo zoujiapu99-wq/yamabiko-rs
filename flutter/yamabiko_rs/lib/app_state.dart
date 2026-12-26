@@ -20,6 +20,7 @@ import 'custom_rule_sets.dart';
 import 'subscriptions.dart';
 import 'lane_config.dart';
 import 'platform/desktop_support.dart';
+import 'resource_stats.dart';
 import 'feedback.dart';
 import 'theme.dart';
 import 'update.dart';
@@ -359,6 +360,7 @@ class HopStat {
 }
 
 class RustStats {
+  final ResourceStats resources;
   final bool up;
   final bool switching;
   final String switchErr;
@@ -414,6 +416,7 @@ class RustStats {
   final String err;
 
   const RustStats({
+    this.resources = const ResourceStats(),
     required this.up,
     this.switching = false,
     this.switchErr = '',
@@ -475,6 +478,7 @@ class RustStats {
       final m = jsonDecode(raw) as Map<String, dynamic>;
       int n(String k) => (m[k] as num?)?.toInt() ?? 0;
       return RustStats(
+        resources: ResourceStats.fromJson(m['resources']),
         up: m['up'] == true,
         switching: m['switching'] == true,
         switchErr: (m['switch_err'] as String?) ?? '',
@@ -759,6 +763,7 @@ class AppState extends ChangeNotifier {
   bool busy = false;
   String lastError = '';
   RustStats? stats;
+  final resourceTrend = ResourceTrend();
   DateTime? since;
   String logBuf = '';
 
@@ -2550,6 +2555,7 @@ class AppState extends ChangeNotifier {
   }
 
   void _resetSpeed() {
+    resourceTrend.clear();
     downHistory.clear();
     upHistory.clear();
     downKbps = 0;
@@ -2867,6 +2873,7 @@ class AppState extends ChangeNotifier {
   }
 
   void _sampleSpeed(RustStats s) {
+    resourceTrend.add(s.session, s.resources);
     final now = DateTime.now();
     final last = _lastSampleAt;
     if (last != null) {

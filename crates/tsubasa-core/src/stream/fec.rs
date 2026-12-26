@@ -34,6 +34,7 @@ fn gf() -> &'static Gf {
 /// All 255 multiplication tables, one per non-zero coefficient: 64 KiB, built
 /// once. A table lookup per byte replaces the branch, log and exp lookup of
 /// the scalar path; repairs and rebuilds are the RPC's hottest byte loops.
+#[cfg(not(target_arch = "aarch64"))]
 fn mul_tables() -> &'static [u8] {
     static T: OnceLock<Vec<u8>> = OnceLock::new();
     T.get_or_init(|| {

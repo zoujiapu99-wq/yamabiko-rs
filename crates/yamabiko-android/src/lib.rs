@@ -3,7 +3,9 @@
 //! with the fd the VpnService built and the server settings; the loop runs
 //! on its own thread until `nativeStop`.
 
-use tsubasa_core::config::{TunnelConfig as TunCfg, LaneConfig as LaneCfg, parse_tunnel_config as parse_tun_cfg, parse_lanes};
+use tsubasa_core::config::{TunnelConfig as TunCfg, LaneConfig as LaneCfg, parse_lanes};
+#[cfg(any(target_os = "android", test))]
+use tsubasa_core::config::parse_tunnel_config as parse_tun_cfg;
 use std::collections::VecDeque;
 use std::net::UdpSocket;
 use std::os::fd::RawFd;
@@ -20,6 +22,7 @@ mod fetch;
 static STATS_REQUESTED: AtomicBool = AtomicBool::new(true);
 static WAKE: std::sync::OnceLock<tsubasa_core::engine::EventWake> = std::sync::OnceLock::new();
 fn wake_engine() { if let Some(wake) = WAKE.get() { wake.signal(); } }
+static TUN_INTERFACE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static S_UP: AtomicBool = AtomicBool::new(false);
 /// What the live tunnel is actually doing: "quic" (direct UDP look) or
 /// "tls" (local TLS relay fallback), plus whether FEC repair generation is
@@ -105,6 +108,7 @@ fn set_err(e: String) {
 }
 
 fn reset_stats() {
+    if let Ok(mut name) = TUN_INTERFACE.lock() { *name = None; }
     for a in [
         &S_TUN_IN, &S_TUN_OUT, &S_V6, &S_SIX, &S_TCP_IN, &S_FLOWS, &S_SFX, &S_SFRX, &S_SENT, &S_RECV,
         &S_TX_BYTES, &S_RX_BYTES, &S_SFX_BYTES, &S_SFRX_BYTES,
@@ -201,7 +205,7 @@ pub fn stats_json() -> String {
         .ok()
         .and_then(|g| g.clone())
         .unwrap_or_default();
-    format!(
+    let json = format!(
         "{{\"up\":{},\"switching\":{},\"switch_err\":\"{}\",\"session\":\"{:08x}\",\"session_age_s\":{},\"paths\":{},\"tun_in\":{},\"tun_out\":{},\"v6\":{},\"six_flows\":{},\"tcp_in\":{},\"flows\":{},\"sfx\":{},\"sfrx\":{},\"sent\":{},\"recv\":{},\"tx_bytes\":{},\"rx_bytes\":{},\"sfx_bytes\":{},\"sfrx_bytes\":{},\"raw_tx_bytes\":{},\"raw_rx_bytes\":{},\"rtt_us\":{},\"min_rtt_us\":{},\"loss_pm\":{},\"cwnd\":{},\"sent_pkts\":{},\"delivered\":{},\"lost\":{},\"rebuilt\":{},\"repaired\":{},\"repairs\":{},\"repairs_late\":{},\"repairs_over\":{},\"stripes\":{},\"stripe_pkts\":{},\"rtt_p50_us\":{},\"rtt_p95_us\":{},\"bw\":{},\"cc\":\"{}\",\"look\":\"{}\",\"fec\":{},\"direct_flows\":{},\"direct_tx\":{},\"direct_rx\":{},\"hops\":{},\"dns\":{},\"dns_decisions\":{},\"diag\":{},\"err\":\"{}\"}}",
         S_UP.load(Ordering::Relaxed),
         S_SWITCHING.load(Ordering::Relaxed),
@@ -253,7 +257,9 @@ pub fn stats_json() -> String {
         dns_decisions,
         if diag.is_empty() { "{}".to_string() } else { diag },
         json_escape(&err)
-    )
+    );
+    let name = TUN_INTERFACE.lock().ok().and_then(|n| n.clone());
+    tsubasa_core::resources::attach(&json, tsubasa_core::resources::sample(name.as_deref(), None))
 }
 
 fn cc_name(v: u64) -> &'static str {
@@ -686,6 +692,9 @@ fn connect_primary(
 /// parameter (parsed from the JSON `nativeStartJson` receives); the loop
 /// runs until `stop` is set or the TUN goes away.
 fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
+    if let Ok(mut name) = TUN_INTERFACE.lock() {
+        *name = tsubasa_core::resources::interface_for_tun_fd(fd);
+    }
     let stop = &control.stop;
     use std::time::Instant as StdInstant;
     use tsubasa_core::names;
@@ -1594,6 +1603,7 @@ fn run_tun(fd: RawFd, cfg: &TunCfg, control: Arc<Control>) {
 /// Queue a hot switch: fills the same `HotCfg` the loop polls and sets the
 /// switching flags. Both the JSON and the positional JNI entry points call
 /// this so behaviour is identical.
+#[cfg(target_os = "android")]
 fn queue_hot(control: &Control, cfg: TunCfg) {
     let lanes_text = cfg.lanes_text.clone();
     let hot = HotCfg {
@@ -1628,6 +1638,15 @@ mod jni_api {
     use jni::objects::{JClass, JString};
     use jni::sys::{jboolean, jint, jlong, jstring};
     use jni::JNIEnv;
+
+    #[no_mangle]
+    pub extern "system" fn Java_dev_yamabiko_rust_RustTunnel_nativeSetOsVersion(
+        mut env: JNIEnv, _class: JClass, version: JString,
+    ) {
+        if let Ok(version) = env.get_string(&version) {
+            tsubasa_core::resources::set_os_version(version.into());
+        }
+    }
 
     fn start(fd: jint, cfg: TunCfg) -> jlong {
         match start_session(fd, cfg) {

@@ -60,6 +60,9 @@ mod tests {
         assert!(routes.contains("128.0.0.0/1"));
         assert!(routes.contains("198.51.100.1 via 192.0.2.254"));
         assert!(ip(&["link", "show", &tun.name]).contains("mtu 1380"));
+        let name = tsubasa_core::resources::interface_for_tun_fd(tun.as_raw_fd()).unwrap();
+        assert_eq!(name, tun.name);
+        assert_eq!(tsubasa_core::resources::sample(Some(&name), None).effective_mtu, Some(1380));
         drop(tun);
         assert_eq!(ip(&["route", "show"]), before);
         // Force the second capture route to fail: all earlier additions unwind.

@@ -104,7 +104,7 @@ class _SimulationPageState extends State<SimulationPage> {
           value: _fec,
           onChanged: _busy ? null : (v) => setState(() => _fec = v),
         ),
-        const Text('已知限制：关闭 FEC 的丢包场景可能失败；失败会保留实际结果。'),
+        const Text('已知限制：关闭 FEC 的丢包场景可能失败；混合场景 seed=42 即使开启 FEC 也会复现恢复停滞。失败会保留实际结果。'),
         const SizedBox(height: 12),
         Wrap(
           spacing: 12,

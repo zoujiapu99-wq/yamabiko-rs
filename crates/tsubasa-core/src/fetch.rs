@@ -262,7 +262,13 @@ impl FetchDrive {
     fn tls_config() -> ClientConfig {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        ClientConfig::builder()
+        // Keep the ring provider selected by all mobile manifests. rustls now
+        // deprecates this provider for lacking PQ, not for an API replacement;
+        // switching native crypto toolchains belongs in a separate migration.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
+            .with_safe_default_protocol_versions().expect("ring supports the default TLS versions")
             .with_root_certificates(roots)
             .with_no_client_auth()
     }
